@@ -129,6 +129,15 @@ archived marked. Tap one and it opens where the desktop left off, history
 included, and stays on the phone. The door only shows when the Mac has
 workspaces to show.
 
+## It updates itself
+
+Once running, the bridge keeps itself current: every few hours it pulls this
+folder from GitHub and restarts on the new code — only when the change reaches
+the bridge, only while every agent is idle, never over local edits, and only
+after the new version passes a boot check (a failure rolls back and the
+running bridge stays up). You get one quiet line on the phone when it happens.
+Turn it off with `"autoUpdate": false` in the config.
+
 ## Keep it running forever
 
 - **Sleep:** a Mac that sleeps takes every agent offline (the phone's CC tab

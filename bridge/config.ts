@@ -66,6 +66,12 @@ export interface BridgeConfig {
    *  = on battery too, 'off' = leave power settings alone. A Mac that sleeps
    *  takes every agent offline with it, and the phone can only say so. */
   keepAwake?: 'ac' | 'always' | 'off'
+  /** Keep the bridge ITSELF current (default true): fast-forward this checkout
+   *  from origin every few hours and restart — only when the change reaches
+   *  the bridge, only while every agent is idle, and only after the new code
+   *  passes a smoke boot (a failure rolls back). false = update by hand
+   *  (git pull + restart), the way it always worked. */
+  autoUpdate?: boolean
 }
 
 const DEFAULTS: BridgeConfig = {
@@ -88,6 +94,7 @@ const DEFAULTS: BridgeConfig = {
   mirrorLive: 24,
   mirrorArchived: 15,
   keepAwake: 'ac',
+  autoUpdate: true,
 }
 
 /** The live/archived mirror windows, as positive integers: the stored config's

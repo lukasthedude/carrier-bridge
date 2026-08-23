@@ -162,6 +162,16 @@ export class HostController implements PeerHandlers {
   get ownerPk(): string | null {
     return this.host.owner
   }
+  /** Every agent's OWN queue is empty — the self-updater's safe moment. A
+   *  desktop-driven busy doesn't count: that work is Conductor's own process,
+   *  not a child of ours, and a restart never touches it. */
+  quiet(): boolean {
+    return [...this.agents.values()].every((rt) => agentState(rt.rec.queue) === 'idle')
+  }
+  /** One quiet line to the owner's phone (the self-updater's goodbye). */
+  note(text: string): void {
+    this.host.sendQuietText(text)
+  }
 
   private attachRuntime(rec: AgentRecord): AgentRuntime {
     const rt = new AgentRuntime(rec, this.state, this.config, this.runner, this.onSignupGate)

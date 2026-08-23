@@ -13,7 +13,8 @@
 
 import { spawn as spawnChild } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { initCrypto } from '../src/crypto'
 import { AuthManager, FakeAuthManager, type AuthApi } from './auth'
 import { ConductorBounce, DarwinDesktop, LogDesktop } from './bounce'
@@ -25,6 +26,7 @@ import { FakeRunner } from './runner-fake'
 import { SdkRunner } from './runner-sdk'
 import { FakeSessions, SdkSessions, type SessionManager } from './sessions'
 import { HostState } from './state'
+import { SelfUpdater } from './update'
 import { FakeUsageSource, UsageSource } from './usage'
 
 async function main(): Promise<void> {
@@ -53,6 +55,15 @@ async function main(): Promise<void> {
       process.exit(1)
     }
   }
+  // The self-updater's smoke test: prove the NEW code boots this far — config
+  // parses, the module graph loads, the SDK is present — then leave without
+  // touching state or sockets. Placed before anything that writes (the
+  // Conductor import edits config.json; HostState opens host.json).
+  if (args.has('--selfcheck')) {
+    console.log(`selfcheck ok — config parses, ${Object.keys(config.projects).length} project(s), runner ${runnerKind}`)
+    process.exit(0)
+  }
+
   const runner: ClaudeRunner = runnerKind === 'fake' ? new FakeRunner() : new SdkRunner()
   const sessions: SessionManager = runnerKind === 'fake' ? new FakeSessions() : new SdkSessions({ conductor: config.conductor })
 
@@ -133,13 +144,45 @@ async function main(): Promise<void> {
   host.start()
   keepAwake(config.keepAwake)
 
+  // Keep OURSELVES current: fast-forward the checkout on a slow cadence and
+  // restart — only when the change reaches the bridge, only with every agent
+  // quiet, and only after the new code passed a smoke boot (bridge/update.ts).
+  // The runner gate keeps it out of the integration suite, which runs this
+  // very file inside a real git checkout.
+  const updater =
+    runnerKind !== 'fake' && config.autoUpdate !== false
+      ? new SelfUpdater({
+          repo: resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+          idle: () => host.quiet(),
+          notify: (t) => host.note(t),
+          restart: () => {
+            host.stop()
+            restartSelf()
+          },
+        })
+      : null
+  updater?.start()
+
   const shutdown = () => {
     console.log('\n  Shutting down — flushing state…')
+    updater?.stop()
     host.stop()
     process.exit(0)
   }
   process.on('SIGINT', shutdown)
   process.on('SIGTERM', shutdown)
+}
+
+/** Restart this process on the code now on disk. Under launchd
+ *  (XPC_SERVICE_NAME=com.carrier.*, KeepAlive=true — verified on the live
+ *  install) a clean exit IS the restart. A terminal run replaces itself: same
+ *  argv, same cwd, same stdio — the old process bows out once the new one is
+ *  up, so `npm start` keeps running the new code without anyone retyping it. */
+function restartSelf(): void {
+  if ((process.env['XPC_SERVICE_NAME'] ?? '').startsWith('com.carrier')) process.exit(0)
+  const child = spawnChild(process.argv[0]!, process.argv.slice(1), { cwd: process.cwd(), stdio: 'inherit' })
+  child.unref()
+  process.exit(0)
 }
 
 /** Keep the Mac from idle-sleeping while the bridge runs — a sleeping Mac
