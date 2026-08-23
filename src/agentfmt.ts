@@ -176,6 +176,60 @@ export function parseBlocks(text: string): Block[] {
   return out
 }
 
+// ---------- what a still-running tool call IS -------------------------------
+// A test suite, a build, an install: one tool call held open for minutes with
+// nothing else on the wire. The phone shows a different indicator for those
+// than for ordinary streaming, and it needs a word for what is happening. The
+// input is the bridge's own display line (toolline.ts) — '$ npm test',
+// 'Read src/net.ts' — so this stays a pure string classifier with no knowledge
+// of tool schemas.
+
+export type RunKind = 'tests' | 'checks' | 'install' | 'build' | 'cmd'
+
+export interface RunHint {
+  kind: RunKind
+  /** the command itself (a shell line, minus the '$ '), else the raw line */
+  text: string
+}
+
+// Tokens are matched WHOLE — 'latest' must not read as 'test', and 'gate' has
+// to, because `npm run gate` is this repo's test suite. A typecheck is NOT a
+// test run: it gets its own quieter word rather than a label that overstates.
+const TEST_WORDS = new Set(['test', 'tests', 'gate', 'e2e', 'vitest', 'jest', 'mocha', 'pytest', 'playwright', 'cypress', 'rspec', 'phpunit', 'karma', 'tox', 'ctest'])
+const CHECK_WORDS = new Set(['typecheck', 'lint', 'eslint', 'tslint', 'ruff', 'flake8', 'mypy', 'clippy', 'audit', 'format', 'prettier'])
+const BUILD_WORDS = new Set(['build', 'compile', 'bundle', 'tsc', 'webpack', 'rollup', 'esbuild', 'make', 'cmake', 'gradle', 'xcodebuild'])
+const PKG_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun'])
+
+/** What a running tool line is doing, for the phone's "still going" indicator.
+ *  A shell line ('$ …') is classified by its words; anything else is passed
+ *  through as-is under 'cmd'. */
+export function runHint(line: string): RunHint {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('$ ')) return { kind: 'cmd', text: trimmed }
+  const cmd = trimmed.slice(2).trim()
+  // `cd repo && npm test` — the last stage is the one doing the work, and it is
+  // what a person would say out loud. Splitting on the CONNECTORS only (not on
+  // a bare '|', which is part of one pipeline) keeps a pipeline whole.
+  const stage = cmd.split(/&&|\|\||;/).map((s) => s.trim()).filter(Boolean).at(-1) ?? cmd
+  const tokens = stage.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  const words = new Set(tokens)
+  // 'ci' is only an install right after a package manager: `npm ci` installs,
+  // but `cat .github/workflows/ci.yml` is just a file read.
+  const install = words.has('install') || (PKG_MANAGERS.has(tokens[0] ?? '') && tokens[1] === 'ci')
+  // Tests win over the rest — `npm run build:test` is a test run. Install
+  // before build: `bundle install` is an install, and 'bundle' also builds.
+  const kind: RunKind = tokens.some((w) => TEST_WORDS.has(w))
+    ? 'tests'
+    : install
+      ? 'install'
+      : tokens.some((w) => CHECK_WORDS.has(w))
+        ? 'checks'
+        : tokens.some((w) => BUILD_WORDS.has(w))
+          ? 'build'
+          : 'cmd'
+  return { kind, text: stage }
+}
+
 /**
  * A friendly model label for the chat header/picker, the way Anthropic writes
  * them: 'claude-fable-5' → 'Fable 5', 'claude-opus-4-8' → 'Opus 4.8',

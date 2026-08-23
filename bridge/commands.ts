@@ -43,6 +43,38 @@ export function parseCommand(input: string): Command {
   }
 }
 
+/** True when a free-text line is a status GLANCE ("any progress?", "you there?",
+ *  "hows it going") rather than a task. While a task runs the engine answers a
+ *  check-in from its own state — it must never queue it, and never let the phone
+ *  steer it into the live turn (that derails the run and, in quiet mode, swallows
+ *  the reply — the "Yoo any progress" that got no answer). Deliberately tight and
+ *  ANCHORED: a real task carries an object ("update THE TESTS"), a glance does
+ *  not, so only short, whole-line, objectless phrases match. A false match just
+ *  yields a status reply instead of a queued task — recoverable; the reverse
+ *  (a glance burning a Claude turn or hijacking the run) is what hurt. Pure and
+ *  unit-tested. */
+export function isCheckIn(input: string): boolean {
+  let s = input.trim().toLowerCase()
+  if (!s || s.length > 40) return false // a glance is short; a task is not
+  s = s.replace(/[?!.…]+$/g, '').trim() // trailing punctuation
+  s = s.replace(/^(?:yo+|hey+|heya|hi+|hello|oi|psst|sup)[\s,]+/, '').trim() // a leading greeting
+  s = s.replace(/\s+/g, ' ')
+  if (!s) return false
+  if (/^still (there|working|going|alive|on it|running|at it|busy)$/.test(s)) return true
+  return CHECKIN_PHRASES.has(s)
+}
+
+const CHECKIN_PHRASES: ReadonlySet<string> = new Set([
+  'progress', 'any progress', 'progress update', 'whats the progress', "what's the progress",
+  'status', 'any status', 'update', 'any update', 'updates', 'any updates', 'news', 'any news',
+  'eta', 'whats the eta', "what's the eta", 'time left', 'how much longer',
+  'hows it going', "how's it going", 'how is it going', 'how goes it', 'how we doing',
+  'hows it looking', "how's it looking", 'hows things', 'how are things', 'you good', 'u good',
+  'you there', 'u there', 'you alive', 'u alive', 'you up', 'u up',
+  'done', 'done yet', 'you done', 'u done', 'finished', 'finished yet', 'ready', 'ready yet',
+  'almost done', 'whats happening', "what's happening", 'whats up', "what's up", 'wyd',
+])
+
 export const HELP_TEXT = [
   'Commands:',
   '/status — model, queue, what I’m doing',

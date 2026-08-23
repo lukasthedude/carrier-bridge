@@ -59,7 +59,11 @@ set at least:
 
 - `signupCode` — the relay access code you were given
 - `name` — how the agent shows up on your phone
-- `projects` — the folder(s) it may work on, e.g. `{ "site": "/Users/me/dev/site" }`
+- `projects` — the folder(s) it may work on, e.g. `{ "site": "/Users/me/dev/site" }`.
+  **On a Mac with [Conductor](https://conductor.build) you can leave this
+  empty**: the first run imports every repo Conductor manages (and
+  `npm start -- --import-conductor` adds new ones later, never overwriting one
+  you set by hand).
 - `defaultProject` — which one a bare task uses
 
 Then run `npm start` again. It prints a **chat code and a QR**.
@@ -101,12 +105,39 @@ When Claude needs a decision it asks in the chat as tappable options.
   outside the project.
 - `acceptEdits` — as above, but file edits never ask.
 - `bypassPermissions` — never asks (only on a machine you're fine handing over).
+  The phone says so: the agent's settings sheet shows **Never asks** and its bar
+  reads "Ready · never asks" — no approval chips or questions will ever come
+  from that agent.
 
 Your own `~/.claude` allow/deny rules still apply on top (deny always wins).
 
+## Conductor: what mirrors, and the workspace browser
+
+On a Mac with Conductor, the phone mirrors the desktop: the **24 most recently
+worked-in** live workspaces (across all your projects; `mirrorLive` in the
+config) appear as agents by themselves, renames and archives follow, and each
+chat tails its desktop session so both screens read as one conversation. A
+new desktop workspace appears within a second; the least recently touched
+mirror that you never used from the phone makes room for it (the desktop keeps
+it). Agents you spawned, opened or sent a task to from the phone are yours and
+never swapped out. The 15 most recently archived workspaces (`mirrorArchived`)
+park in the phone's Archived list.
+
+Everything else — a Mac can hold hundreds — is under **＋ New agent → project →
+Open a workspace**: the desktop's workspaces, live first and most recent first,
+archived marked. Tap one and it opens where the desktop left off, history
+included, and stays on the phone. The door only shows when the Mac has
+workspaces to show.
+
 ## Keep it running forever
 
-- **Stop sleeping:** System Settings → Displays → prevent sleeping while plugged in.
+- **Sleep:** a Mac that sleeps takes every agent offline (the phone's CC tab
+  shows the Mac as *Offline · last seen …*). The bridge holds a `caffeinate`
+  assertion while it runs — `keepAwake: "ac"` (the default) keeps the Mac
+  awake while plugged in and lets a laptop on battery sleep normally;
+  `"always"` keeps it awake on battery too; `"off"` leaves power alone. A
+  closed laptop lid still sleeps it; System Settings → Displays → prevent
+  sleeping while plugged in is the belt to this suspender.
 - **Auto-start + restart:** edit the paths in `bridge/com.carrier.bridge.plist`,
   then `cp` it to `~/Library/LaunchAgents/` and
   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.carrier.bridge.plist`.
@@ -119,6 +150,16 @@ Your own `~/.claude` allow/deny rules still apply on top (deny always wins).
 - **"Claude Agent SDK not installed"** — `npm install` in this folder again.
 - **Re-pair / wrong phone** — `npm start -- --reset-owner`, then pair again.
 - **See what it's doing** — `tail -f ~/.carrier-bridge/bridge.log`.
+- **"the relay is not taking new accounts right now (reg-limit)"** — the relay
+  caps NEW accounts per hour for everyone; a first boot that mirrors many
+  workspaces mints one identity each and can meet it. Already-registered
+  agents keep working; the rest retry every 5 minutes. Wait, or lower
+  `mirrorLive`.
+- **A workspace I'm working in isn't on the phone** — the mirror is a window
+  of the most recent ones; the rest are under ＋ → project → *Open a
+  workspace*. Raise `mirrorLive` to mirror more unasked.
+- **The phone shows the Mac as Offline** — it's asleep or the bridge isn't
+  running; the header says when it was last seen. See *Sleep* above.
 
 ## Config reference
 

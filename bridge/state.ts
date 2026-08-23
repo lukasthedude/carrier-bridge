@@ -20,10 +20,15 @@ export interface Task {
   createdTs: number
   /** short label for the phone's queue/status (first line, trimmed) */
   title: string
+  /** attached images (absolute paths under the bridge's attach dir) — they
+   *  join the prompt as vision blocks and are deleted when the task ends */
+  images?: string[]
 }
 
 /** The persistence surface the Engine needs — AgentState satisfies it. */
 export interface EngineState {
+  /** stable identity for this agent's live Claude conversation (runner key) */
+  readonly key: string
   queue: Task[]
   session(project: string): string | undefined
   setSession(project: string, id: string): void
@@ -32,7 +37,18 @@ export interface EngineState {
   /** persisted per-agent preferences; undefined = the config/SDK default */
   readonly mode: string | undefined
   readonly effort: string | undefined
-  setPrefs(p: { mode?: string; effort?: string }): void
+  readonly progress: string | undefined
+  setPrefs(p: { mode?: string; effort?: string; progress?: string }): void
+  /** duration history for the estimator */
+  readonly durations: number[]
+  noteDuration(ms: number): void
+  /** the last few finished tasks (title/ok/at, newest first, ≤5) — rides
+   *  a-status so the phone's CC tab can show "✓ shipped" lines */
+  readonly recent: { title: string; ok: boolean; at: number }[]
+  noteRecent(r: { title: string; ok: boolean; at: number }): void
+  /** images received but not yet claimed by a task (paths, oldest first) */
+  readonly pendingImages: string[]
+  setPendingImages(paths: string[]): void
 }
 
 /** One agent in the fleet: its own identity, worktree, Claude session, queue. */
@@ -53,21 +69,63 @@ export interface AgentRecord {
   sessionId?: string
   /** transcript backfill already sent to the phone (never resend on restart) */
   histSent?: boolean
+  /** still wearing its placeholder name — the FIRST task's keywords become the
+   *  real name (Conductor derives workspace titles the same way) */
+  autoNamed?: true
+  /** next a-hist offset — the backfill used 0..N-1; the live desktop tail
+   *  continues from here so every forwarded turn gets a unique, replayable id */
+  histOff?: number
   /** archived (Conductor-style): stopped, worktree removed, record kept */
   archived?: boolean
+  /** when it was archived (ms) — the recency the roster budget prunes by once
+   *  the fleet outgrows MAX_HOST_AGENTS (least recently archived goes first) */
+  archivedAt?: number
+  /** the owner has a stake in this agent from the PHONE — spawned it, opened it
+   *  from the workspace browser, restored it, or sent it a task. A pinned agent
+   *  is never swapped out by the live mirror window; a mirror-born agent nobody
+   *  touched from the phone is (the desktop keeps it; the browser finds it). */
+  pinned?: true
+  /** last moment this agent was worked in (ms): a task from the phone, or the
+   *  desktop writing its transcript. The live mirror window ranks by it. */
+  activeAt?: number
   /** Conductor workspace id this agent MIRRORS (created by the desktop app);
    *  the workspace is the source of truth — close degrades to archive. */
   conductorWs?: string
-  /** permission mode override ('default'|'plan'|…); unset = config default */
+  /** phone-born + Conductor-registered, and the running desktop hasn't been
+   *  bounced for it yet — cleared when the catch-up relaunch is requested
+   *  (once its session exists, so the bounced app opens ON the conversation) */
+  needsBounce?: true
+  /** permission mode override ('auto'|'default'|'plan'|…); unset = config default */
   mode?: string
   /** reasoning effort ('low'…'max'); unset = the SDK's model default */
   effort?: string
+  /** chat verbosity ('all'|'final'); unset = config default */
+  progress?: string
+  /** recent completed task durations (ms, newest last, ≤8) — the "~4m left"
+   *  estimate learns from these */
+  durations?: number[]
+  /** the last few finished tasks, newest first (≤5) — the status-board line */
+  recent?: { title: string; ok: boolean; at: number }[]
+  /** images received but not yet claimed by a task (attach-dir paths) */
+  pendingImages?: string[]
   queue: Task[]
+}
+
+/** Ship-board preferences. `watch` is armed the first time the phone opens the
+ *  board and never disarms: it is what lets the Mac keep an eye on a running
+ *  gate (and ping when it lands) across restarts. `notify` is the ping itself,
+ *  on unless the owner turns it off. ORDER AND REMOVAL are deliberately absent —
+ *  they live on the phone, because they are how one phone likes to read the
+ *  board, not a fact about this Mac. */
+export interface CiPrefs {
+  watch?: boolean
+  notify?: boolean
 }
 
 interface HostPersisted {
   ownerPk: string | null
   agents: AgentRecord[]
+  ci?: CiPrefs
 }
 
 export function taskTitle(text: string): string {
@@ -101,6 +159,16 @@ export class HostState {
     this.store.flushSync()
   }
 
+  get ci(): CiPrefs {
+    return this.s.ci ?? {}
+  }
+  setCi(p: CiPrefs): void {
+    const next = { ...this.ci, ...p }
+    if (next.watch === this.ci.watch && next.notify === this.ci.notify) return
+    this.s.ci = next
+    this.store.flushSync()
+  }
+
   get agents(): AgentRecord[] {
     return this.s.agents
   }
@@ -118,6 +186,7 @@ export class HostState {
     const a = this.s.agents.find((x) => x.pk === pk)
     if (a) {
       a.archived = true
+      a.archivedAt = Date.now()
       this.store.flushSync()
     }
   }
@@ -137,6 +206,9 @@ export class AgentState implements EngineState {
     private host: HostState,
   ) {
     if (!rec.queue) rec.queue = []
+  }
+  get key(): string {
+    return this.rec.id
   }
   get queue(): Task[] {
     return this.rec.queue
@@ -161,10 +233,35 @@ export class AgentState implements EngineState {
   get effort(): string | undefined {
     return this.rec.effort
   }
-  setPrefs(p: { mode?: string; effort?: string }): void {
+  get progress(): string | undefined {
+    return this.rec.progress
+  }
+  setPrefs(p: { mode?: string; effort?: string; progress?: string }): void {
     if (p.mode !== undefined) this.rec.mode = p.mode
     if (p.effort !== undefined) this.rec.effort = p.effort
+    if (p.progress !== undefined) this.rec.progress = p.progress
     this.host.save()
+  }
+  get durations(): number[] {
+    return this.rec.durations ?? []
+  }
+  noteDuration(ms: number): void {
+    this.rec.durations = [...(this.rec.durations ?? []), ms].slice(-8)
+    this.host.markDirty()
+  }
+  get recent(): { title: string; ok: boolean; at: number }[] {
+    return this.rec.recent ?? []
+  }
+  noteRecent(r: { title: string; ok: boolean; at: number }): void {
+    this.rec.recent = [r, ...(this.rec.recent ?? [])].slice(0, 5)
+    this.host.markDirty()
+  }
+  get pendingImages(): string[] {
+    return this.rec.pendingImages ?? []
+  }
+  setPendingImages(paths: string[]): void {
+    this.rec.pendingImages = paths.length ? paths : undefined
+    this.host.markDirty()
   }
   saveQueue(): void {
     this.host.save()

@@ -7,8 +7,9 @@
 // (a deny always wins). A heuristic can't be airtight — the ask-back is the
 // real safety net, so over-asking is the intended failure mode.
 
+import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export type ToolVerdict = 'auto' | 'ask'
 
@@ -17,6 +18,11 @@ export type ToolVerdict = 'auto' | 'ask'
 const FILE_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 // Non-filesystem safe tools.
 const AUTO_TOOLS = new Set(['TodoWrite'])
+// The bridge's OWN tools (runner-sdk.ts mounts them as the `carrier` MCP
+// server): they only ever hand a file to the paired phone — the owner's own
+// device — so asking the owner "may I send you this?" is noise, not safety.
+// Any OTHER MCP server still asks: its tools can reach anything.
+const OWN_TOOL_PREFIX = 'mcp__carrier__'
 
 // Verbs that only read or make project-local, side-effect-light changes. NOTE:
 // deliberately excludes interpreters (node/python/awk/sed/perl/ruby/osascript…)
@@ -67,6 +73,7 @@ export function classifyTool(toolName: string, input: Record<string, unknown>, p
     return 'auto'
   }
   if (AUTO_TOOLS.has(toolName)) return 'auto'
+  if (toolName.startsWith(OWN_TOOL_PREFIX)) return 'auto'
   return 'ask' // WebFetch/WebSearch/MCP/unknown → ask
 }
 
@@ -101,8 +108,24 @@ function absFrom(projectDir: string, p: string): string {
   return isAbsolute(p) ? p : resolve(projectDir, p)
 }
 
+/** Canonicalize through symlinks so containment can't be fooled either way —
+ *  macOS mounts /tmp and /var as symlinks into /private, so a worktree there
+ *  compares as OUTSIDE its own path without this (over-asking on every edit).
+ *  A path that doesn't exist yet (a Write about to create it) canonicalizes
+ *  its nearest existing ancestor and keeps the tail. */
+function realAbs(p: string): string {
+  const abs = resolve(p)
+  try {
+    return realpathSync(abs)
+  } catch {
+    const parent = dirname(abs)
+    if (parent === abs) return abs // hit the root — nothing more to resolve
+    return join(realAbs(parent), basename(abs))
+  }
+}
+
 function within(dir: string, file: string): boolean {
-  const d = resolve(dir)
-  const f = resolve(file)
+  const d = realAbs(dir)
+  const f = realAbs(file)
   return f === d || f.startsWith(d + '/')
 }

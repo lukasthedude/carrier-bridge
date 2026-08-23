@@ -6,8 +6,15 @@
 //   progress: X    → emits one progress note, result X
 //   ask: Q | A;B   → one question round-trip, result "answered: <answer>"
 //   sleep: N       → wait N ms, interruptible (result "cancelled" if stopped)
+//   tools: A;B | X → live snapshots (each tool run→ok, streaming text, todos),
+//                    then result X (exercises the a-live path)
+//   file: N | body → hands the owner a file named N with body as its bytes
+//                    (the agent→phone file lane); result = the delivery note.
+//                    `body` may be `x*40000` — a token repeated, so a multi-chunk
+//                    file fits in a 4000-char task message
 //   <anything>     → result "done: <text>"
 
+import { guessMime } from './filewire'
 import type { ClaudeRunner, RunContext, RunHandle, RunResult } from './runner'
 import type { Task } from './state'
 
@@ -36,6 +43,23 @@ export class FakeRunner implements ClaudeRunner {
     const rest = m?.[2] ?? ''
 
     if (verb === 'echo') return fin(true, rest)
+    // report the task's attached images (count + whether the files exist) —
+    // how the integration test proves a-img slices became a real attachment
+    if (verb === 'images') {
+      const { existsSync } = await import('node:fs')
+      const paths = task.images ?? []
+      return fin(true, `images: ${paths.length} attached, ${paths.filter((p) => existsSync(p)).length} on disk`)
+    }
+    if (verb === 'file') {
+      const [name, body] = rest.split('|')
+      const fname = (name ?? 'note.txt').trim() || 'note.txt'
+      const spec = (body ?? '').trim() || 'hello from the agent'
+      const rep = /^(.+?)\*(\d+)$/.exec(spec)
+      const bytes = new TextEncoder().encode(rep ? rep[1]!.repeat(Number(rep[2])) : spec)
+      if (!ctx.onFile) return fin(false, 'this runner has no file lane')
+      const r = await ctx.onFile({ name: fname, mime: guessMime(fname), bytes })
+      return fin(r.ok, r.note)
+    }
     if (verb === 'fail') return fin(false, rest || 'boom')
     if (verb === 'long') return fin(true, 'x'.repeat(Number(rest) || 9000))
     if (verb === 'progress') {
@@ -58,6 +82,19 @@ export class FakeRunner implements ClaudeRunner {
         await new Promise((r) => setTimeout(r, 25))
       }
       return fin(true, `slept ${ms}`)
+    }
+    if (verb === 'tools') {
+      const [names, result] = rest.split('|')
+      const tools: { name: string; line: string; state: 'run' | 'ok' | 'err' }[] = []
+      for (const name of (names ?? 'Bash').split(';').map((s) => s.trim()).filter(Boolean)) {
+        tools.push({ name, line: `${name} something`, state: 'run' })
+        ctx.onLive?.({ tools: [...tools], todos: [{ text: 'first step', state: 'active' }] })
+        await new Promise((r) => setTimeout(r, 40))
+        tools[tools.length - 1]!.state = 'ok'
+        ctx.onLive?.({ text: `working after ${name}…`, tools: [...tools], todos: [{ text: 'first step', state: 'active' }] })
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      return fin(true, (result ?? 'toolwork done').trim())
     }
     return fin(true, `done: ${task.text}`)
   }
