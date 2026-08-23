@@ -789,27 +789,33 @@ export class HostController implements PeerHandlers {
         }
         parkable.push(...keep.filter((x) => !byCwd.has(x.ws.path)))
       }
-      // newest first ACROSS projects, so a Mac with many repos parks the
-      // workspaces someone archived today before last month's
-      parkable.sort((a, b) => (b.ws.updatedAt ?? 0) - (a.ws.updatedAt ?? 0))
-      for (const { project, spec, ws, cache } of parkable) {
-        if (this.state.agents.length >= MAX_HOST_AGENTS) break
-        this.adoptWorkspace(project, ws, await this.wsName(ws, project, spec, cache), { parked: true, activeAt: ws.updatedAt ?? 0 })
-        changed = true
-      }
-
-      // 5. the roster budget: live agents always ride; archived records fill
-      //    what is left, most recently archived first. A record past that line
-      //    would be cut from the roster anyway — and the phone reads a roster
-      //    that omits an agent as "forgotten" and removes the chat — so keeping
-      //    it here only let the fleet silently outgrow its own announcement.
-      const room = MAX_HOST_AGENTS - this.state.agents.filter((a) => !a.archived).length
-      const archivedRecs = this.state.agents
-        .filter((a) => a.archived)
-        .sort((a, b) => (b.archivedAt ?? b.activeAt ?? 0) - (a.archivedAt ?? a.activeAt ?? 0))
-      for (const a of archivedRecs.slice(Math.max(0, room))) {
-        this.state.removeAgent(a.pk)
-        changed = true
+      // 5. THE ROSTER BUDGET, archived side. Live agents always ride; archived
+      //    fill what is left — `room` slots — most recently archived first, and
+      //    the candidates are BOTH the archived records already here (ranked by
+      //    when they were archived) AND the window members not yet parked
+      //    (ranked by the desktop's touch). One ranking, one line: rows above
+      //    it get parked, records below it are dropped. Computed together so a
+      //    fleet AT the cap still slides — park-until-full alone froze the
+      //    Archived list on whatever reached the cap first, and a record past
+      //    the line would be cut from the roster anyway (the phone reads a
+      //    roster that omits an agent as "forgotten" and removes the chat), so
+      //    keeping it only let the fleet silently outgrow its own announcement.
+      const room = Math.max(0, MAX_HOST_AGENTS - this.state.agents.filter((a) => !a.archived).length)
+      const ranked: { at: number; rec?: AgentRecord; row?: (typeof parkable)[number] }[] = [
+        ...this.state.agents.filter((a) => a.archived).map((a) => ({ at: a.archivedAt ?? a.activeAt ?? 0, rec: a })),
+        ...parkable.map((row) => ({ at: row.ws.updatedAt ?? 0, row })),
+      ].sort((a, b) => b.at - a.at)
+      for (const [i, c] of ranked.entries()) {
+        if (i < room) {
+          if (c.row) {
+            const { project, spec, ws, cache } = c.row
+            this.adoptWorkspace(project, ws, await this.wsName(ws, project, spec, cache), { parked: true, activeAt: ws.updatedAt ?? 0 })
+            changed = true
+          }
+        } else if (c.rec) {
+          this.state.removeAgent(c.rec.pk)
+          changed = true
+        }
       }
 
       if (changed) this.announceRoster()
