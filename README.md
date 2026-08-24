@@ -123,6 +123,15 @@ it). Agents you spawned, opened or sent a task to from the phone are yours and
 never swapped out. The 15 most recently archived workspaces (`mirrorArchived`)
 park in the phone's Archived list.
 
+`mirrorLive` goes up to **128** if you live in more workspaces than the default
+24. Three things to know before you raise it: live agents take the roster's room
+*before* archived ones park in it (a window of 128 leaves nothing for the
+Archived list); new mirrors arrive at a dozen a minute rather than all at once,
+since each one registers a fresh identity with the relay and that hourly ceiling
+is shared with everyone else's signups; and the phone has to be on a build that
+accepts 128 (an older app rejects an oversized roster and keeps the fleet it
+last saw, so update the app first, then raise this).
+
 Everything else — a Mac can hold hundreds — is under **＋ New agent → project →
 Open a workspace**: the desktop's workspaces, live first and most recent first,
 archived marked. Tap one and it opens where the desktop left off, history
@@ -166,7 +175,7 @@ Turn it off with `"autoUpdate": false` in the config.
   `mirrorLive`.
 - **A workspace I'm working in isn't on the phone** — the mirror is a window
   of the most recent ones; the rest are under ＋ → project → *Open a
-  workspace*. Raise `mirrorLive` to mirror more unasked.
+  workspace*. Raise `mirrorLive` (up to 128) to mirror more unasked.
 - **The phone shows the Mac as Offline** — it's asleep or the bridge isn't
   running; the header says when it was last seen. See *Sleep* above.
 

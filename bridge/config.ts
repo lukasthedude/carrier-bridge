@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { MAX_HOST_AGENTS } from '../src/protocol'
 
 /** A project the host can spawn agents on. */
 export interface ProjectSpec {
@@ -56,10 +57,13 @@ export interface BridgeConfig {
    *  projects. A Mac with fewer live workspaces than this mirrors every one; a
    *  Mac with hundreds mirrors the working set and offers the rest in the
    *  phone's workspace browser (Open a workspace). Agents you spawned, opened
-   *  or tasked from the phone never count against it. Default 24. */
+   *  or tasked from the phone never count against it. Default 24, ceiling
+   *  MAX_HOST_AGENTS — raise it if you live in more workspaces than that, but
+   *  every one is a relay identity, a socket and a transcript watch on this Mac,
+   *  and live agents take the roster's room BEFORE archived ones park in it. */
   mirrorLive?: number
   /** How many recently ARCHIVED desktop workspaces (per project) park on the
-   *  phone's Archived list without being asked. Default 15. */
+   *  phone's Archived list without being asked. Default 15, same ceiling. */
   mirrorArchived?: number
   /** Keep the Mac awake while the bridge runs (macOS `caffeinate`): 'ac' =
    *  only while plugged in (default — a laptop on battery still sleeps), 'always'
@@ -100,9 +104,15 @@ const DEFAULTS: BridgeConfig = {
 /** The live/archived mirror windows, as positive integers: the stored config's
  *  value, else the default. A zero or junk value falls back rather than turning
  *  the mirror off by accident ("mirrorLive": 0 reads as a typo, not a wish —
- *  `conductor: false` is the switch for that). */
+ *  `conductor: false` is the switch for that).
+ *
+ *  Both are CLAMPED to MAX_HOST_AGENTS, the roster's own ceiling: a window past
+ *  it isn't a bigger fleet, it's a roster that gets cut on the way out — and the
+ *  phone reads a missing row as "the host forgot this one" and deletes the chat.
+ *  Better to honour the ceiling quietly than to churn chats at it. */
 export function mirrorWindows(cfg: Pick<BridgeConfig, 'mirrorLive' | 'mirrorArchived'>): { live: number; archived: number } {
-  const pos = (v: unknown, dflt: number): number => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : dflt)
+  const pos = (v: unknown, dflt: number): number =>
+    Math.min(typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : dflt, MAX_HOST_AGENTS)
   return { live: pos(cfg.mirrorLive, DEFAULTS.mirrorLive!), archived: pos(cfg.mirrorArchived, DEFAULTS.mirrorArchived!) }
 }
 

@@ -40,6 +40,19 @@ export interface PeerOpts {
   onSignupGate: (code: string, msg: string) => void
   /** agents run silent; only the host narrates to the console. */
   quiet?: boolean
+  /** read at SEND time: may this peer's messages ask the relay for a push?
+   *  The owner's Agent-notifications switch (a-prefs, persisted on the host)
+   *  rides in here for every agent peer; absent = always wake (the host). */
+  wake?: () => boolean
+  /** the owner's LINKED DEVICES (their dev-list, persisted on the host), read
+   *  at send time: every owner-directed frame is sealed and sent once per
+   *  device, and frames FROM any of them are honored as the owner's. This is
+   *  the whole of CC Remote's multidevice story — the phone types, the iPad
+   *  watches the same chat move, either answers. */
+  ownerDevices?: () => string[]
+  /** the owner's dev-list arrived (accepted from the PINNED identity only —
+   *  a device must never rewrite the roster that authorizes it). */
+  onDevList?: (epoch: number, pks: string[]) => void
 }
 
 export interface PeerHandlers {
@@ -52,7 +65,7 @@ export interface PeerHandlers {
   /** one slice of an attached image (reassembled by the engine; joins the next task) */
   onImage?(img: { id: string; seq: number; total: number; mime: string; data: string; name?: string }): void
   // host role
-  onSpawn?(spawn: { project: string; branch?: string; attach?: string; ws?: string }): void
+  onSpawn?(spawn: { project: string; branch?: string; attach?: string; ws?: string; mode?: string; progress?: string }): void
   onClose?(pk: string, archive?: boolean): void
   onRevive?(pk: string): void
   onList?(project: string): void
@@ -67,7 +80,16 @@ export interface PeerHandlers {
   /** the owner opened the ship board (reply with sendCi) */
   onCiReq?(): void
   /** the owner acted on a board row: cancel / re-run / ping-me-when-it-lands */
-  onCiCtl?(ctl: { ts: number; op: 'cancel' | 'rerun' | 'notify'; key?: string; on?: boolean }): void
+  onCiCtl?(ctl: { ts: number; op: 'cancel' | 'rerun' | 'notify' | 'auto'; key?: string; on?: boolean }): void
+  /** the owner's wake preferences (the Agent-notifications switch) */
+  onPrefs?(p: { ts: number; wake: boolean }): void
+}
+
+/** May a frame of this kind ask the relay for a push? Only what the owner
+ *  reads as a message (text, a file's bubble) — and only while the owner's
+ *  Agent-notifications switch says wake. Pure and exported for tests. */
+export function wantsWake(kind: string, wake: boolean): boolean {
+  return (kind === 'msg' || kind === 'file-meta') && wake
 }
 
 /** What sendDiff puts on the wire (already clamped by the builder). */
@@ -130,11 +152,38 @@ export class CarrierPeer {
     return { kind: 'hello', name: this.opts.name, pk: this.myPk, caps: this.opts.caps ?? ['cc'] }
   }
 
+  /** Everywhere the owner reads: the pinned identity plus their linked
+   *  devices. Read per send, so a device linked mid-session starts receiving
+   *  on the very next frame. */
+  private ownerTargets(): string[] {
+    if (!this.ownerPk) return []
+    const extra = (this.opts.ownerDevices?.() ?? []).filter((pk) => pk !== this.ownerPk && pk !== this.myPk)
+    return [this.ownerPk, ...extra]
+  }
+
+  /** Is this sender the owner — on any of their devices? */
+  private isOwnerSender(from: string): boolean {
+    return from === this.ownerPk || (this.opts.ownerDevices?.() ?? []).includes(from)
+  }
+
+  /** Seal + send one inner to every owner device. THE mirror: same custody id
+   *  per target (mailboxes are per recipient), same wake flavor. */
+  private fanOwner(inner: Inner, ccPush?: 'done' | 'ask'): void {
+    for (const pk of this.ownerTargets()) this.sendInner(pk, inner, ccPush)
+  }
+
   private onReady(): void {
     if (this.ownerPk) {
-      this.sendInner(this.ownerPk, this.hello()) // remind the phone who we are + our caps
+      this.fanOwner(this.hello()) // remind every device who we are + our caps
       this.handlers?.onOwnerConnected?.()
     }
+  }
+
+  /** Re-introduce this peer to every owner device NOW (the roster just grew:
+   *  a fresh device classifies the chat the moment the hello lands, instead of
+   *  waiting for the next reconnect). */
+  refan(): void {
+    if (this.ownerPk) this.fanOwner(this.hello())
   }
 
   private async onFrame(from: string, data: string): Promise<void> {
@@ -157,15 +206,23 @@ export class CarrierPeer {
       }
       return
     }
-    if (from !== this.ownerPk) return // pinned — ignore every other sender
+    // Pinned to the OWNER — but the owner is a person with devices, not one
+    // key: any pk in their adopted dev-list speaks with their voice (type on
+    // the phone, answer from the iPad). Everyone else stays ignored.
+    if (!this.isOwnerSender(from)) return
 
     switch (inner.kind) {
+      case 'dev-list':
+        // Only the pinned identity may (re)write the roster that authorizes
+        // its devices — a device rewriting it could re-author itself in.
+        if (from === this.ownerPk) this.opts.onDevList?.(inner.epoch, inner.devices.map((d) => d.pk))
+        return
       case 'hello':
         this.sendInner(from, this.hello())
         this.handlers?.onOwnerConnected?.()
         return
       case 'msg':
-        this.sendAck([inner.id])
+        this.sendAck([inner.id], from)
         this.handlers?.onOwnerMessage?.(inner.text, inner.id)
         return
       case 'a-ctl':
@@ -182,7 +239,7 @@ export class CarrierPeer {
         })
         return
       case 'a-spawn':
-        this.handlers?.onSpawn?.({ project: inner.project, ...(inner.branch ? { branch: inner.branch } : {}), ...(inner.attach ? { attach: inner.attach } : {}), ...(inner.ws ? { ws: inner.ws } : {}) })
+        this.handlers?.onSpawn?.({ project: inner.project, ...(inner.branch ? { branch: inner.branch } : {}), ...(inner.attach ? { attach: inner.attach } : {}), ...(inner.ws ? { ws: inner.ws } : {}), ...(inner.mode ? { mode: inner.mode } : {}), ...(inner.progress ? { progress: inner.progress } : {}) })
         return
       case 'a-ws-req':
         this.handlers?.onWsReq?.(inner.project)
@@ -200,7 +257,7 @@ export class CarrierPeer {
         this.handlers?.onDiffReq?.()
         return
       case 'file-req':
-        this.serveFileReq(inner.fid, inner.need)
+        this.serveFileReq(from, inner.fid, inner.need)
         return
       case 'a-img':
         this.handlers?.onImage?.({ id: inner.id, seq: inner.seq, total: inner.total, mime: inner.mime, data: inner.data, ...(inner.name ? { name: inner.name } : {}) })
@@ -216,6 +273,9 @@ export class CarrierPeer {
         return
       case 'a-ci-req':
         this.handlers?.onCiReq?.()
+        return
+      case 'a-prefs':
+        this.handlers?.onPrefs?.({ ts: inner.ts, wake: inner.wake })
         return
       case 'a-ci-ctl':
         this.handlers?.onCiCtl?.({ ts: inner.ts, op: inner.op, ...(inner.key ? { key: inner.key } : {}), ...(inner.on !== undefined ? { on: inner.on } : {}) })
@@ -240,7 +300,30 @@ export class CarrierPeer {
       if (!chunk) continue
       const id = toB64u(randomBytes(8))
       if (!firstId) firstId = id
-      this.sendInner(this.ownerPk, { kind: 'msg', id, ts, text: chunk }, firstId === id ? ccPush : undefined)
+      this.fanOwner({ kind: 'msg', id, ts, text: chunk }, firstId === id ? ccPush : undefined)
+      ts += 1
+    }
+    return firstId
+  }
+
+  /** The agent's PLAN, as its own artifact: chunked like text but tagged so the
+   *  phone renders the plan card instead of a prose bubble, and QUIET — the
+   *  approval ask that follows right behind it carries the wake. */
+  sendPlan(md: string): string {
+    if (!this.ownerPk || !md.trim()) return ''
+    let firstId = ''
+    let ts = Date.now()
+    for (const chunk of chunkText(md)) {
+      if (!chunk) continue
+      const id = toB64u(randomBytes(8))
+      if (!firstId) firstId = id
+      for (const pk of this.ownerTargets()) {
+        try {
+          this.relay.send(pk, encodeFrame({ kind: 'msg', id, ts, text: chunk, tag: 'plan' }, fromB64u(pk), this.identity.privateKey), { push: false, store: true, id })
+        } catch {
+          /* one bad target must not cost the others their copy */
+        }
+      }
       ts += 1
     }
     return firstId
@@ -252,13 +335,14 @@ export class CarrierPeer {
   sendQuietText(text: string): string {
     if (!this.ownerPk || !text.trim()) return ''
     const id = toB64u(randomBytes(8))
-    let frame: string
-    try {
-      frame = encodeFrame({ kind: 'msg', id, ts: Date.now(), text: text.slice(0, 4000) }, fromB64u(this.ownerPk), this.identity.privateKey)
-    } catch {
-      return ''
+    const ts = Date.now()
+    for (const pk of this.ownerTargets()) {
+      try {
+        this.relay.send(pk, encodeFrame({ kind: 'msg', id, ts, text: text.slice(0, 4000) }, fromB64u(pk), this.identity.privateKey), { push: false, store: true, id })
+      } catch {
+        /* one bad target must not cost the others their copy */
+      }
     }
-    this.relay.send(this.ownerPk, frame, { push: false, store: true, id })
     return id
   }
 
@@ -267,13 +351,14 @@ export class CarrierPeer {
    *  edit — the newest — instead of a stack of ticks. */
   sendEdit(targetId: string, text: string): void {
     if (!this.ownerPk || !text.trim()) return
-    let frame: string
-    try {
-      frame = encodeFrame({ kind: 'edit', id: targetId, ts: Date.now(), text: text.slice(0, 4000) }, fromB64u(this.ownerPk), this.identity.privateKey)
-    } catch {
-      return
+    const ts = Date.now()
+    for (const pk of this.ownerTargets()) {
+      try {
+        this.relay.send(pk, encodeFrame({ kind: 'edit', id: targetId, ts, text: text.slice(0, 4000) }, fromB64u(pk), this.identity.privateKey), { push: false, store: true, id: `ed.${targetId.slice(0, 20)}` })
+      } catch {
+        /* one bad target must not cost the others their copy */
+      }
     }
-    this.relay.send(this.ownerPk, frame, { push: false, store: true, id: `ed.${targetId.slice(0, 20)}` })
   }
 
   /** Hand the owner a FILE — a PDF the agent rendered, a chart, a log. It rides
@@ -293,40 +378,50 @@ export class CarrierPeer {
     if (bytes.length === 0) return { error: 'The file is empty.' }
     if (bytes.length > MAX_SEND_FILE_SIZE) return { error: `Files are limited to ${Math.floor(MAX_SEND_FILE_SIZE / (1024 * 1024))} MB (this one is ${(bytes.length / (1024 * 1024)).toFixed(1)} MB).` }
     const file: OutFile = { fid: toB64u(randomBytes(16)), id: toB64u(randomBytes(8)), name: safeFileName(name), mime: mime || 'application/octet-stream', bytes, chunks: chunkCount(bytes.length), at: Date.now() }
-    let frames: ReturnType<typeof buildFileFrames>
-    try {
-      frames = buildFileFrames(file, this.ownerPk, this.identity.privateKey)
-    } catch (e) {
-      return { error: (e as Error).message }
-    }
     this.outFiles.add(file)
-    this.sendInner(this.ownerPk, frames.meta)
-    if (bytes.length <= custodyPerCopyMax(this.relay.mailboxBytes ?? undefined)) {
-      for (const c of frames.chunks) this.sendBinary(this.ownerPk, c.frame, c.custodyId)
-      this.sendInner(this.ownerPk, frames.done)
+    // One transfer per device, same fid: each target's mailbox holds its own
+    // sealed copy, and each device's repair asks come back here by fid.
+    let delivered = 0
+    for (const pk of this.ownerTargets()) {
+      let frames: ReturnType<typeof buildFileFrames>
+      try {
+        frames = buildFileFrames(file, pk, this.identity.privateKey)
+      } catch (e) {
+        if (pk === this.ownerPk) return { error: (e as Error).message }
+        continue // a device copy failing must not cost the owner theirs
+      }
+      this.sendInner(pk, frames.meta)
+      if (bytes.length <= custodyPerCopyMax(this.relay.mailboxBytes ?? undefined)) {
+        for (const c of frames.chunks) this.sendBinary(pk, c.frame, c.custodyId)
+        this.sendInner(pk, frames.done)
+      }
+      delivered++
     }
+    if (!delivered) return { error: 'Could not seal the file for any of your devices.' }
     return { id: file.id, fid: file.fid }
   }
 
   /** The phone's repair ask: re-serve the ranges from the ledger and close with
    *  `file-done`; a fid we no longer hold gets `file-gone` so its bubble can
    *  say so instead of spinning for ever. */
-  private serveFileReq(fid: string, need: [number, number][]): void {
+  private serveFileReq(from: string, fid: string, need: [number, number][]): void {
     if (!this.ownerPk) return
     const indexes = this.outFiles.ranges(fid, need)
     const file = this.outFiles.get(fid)
     if (!indexes || !file) {
-      this.sendInner(this.ownerPk, { kind: 'file-gone', fid })
+      this.sendInner(from, { kind: 'file-gone', fid })
       return
     }
     let frames: ReturnType<typeof buildFileFrames>
     try {
-      frames = buildFileFrames(file, this.ownerPk, this.identity.privateKey, indexes)
+      // sealed for the ASKER — with the fan, either of the owner's devices may
+      // be the one with the gap
+      frames = buildFileFrames(file, from, this.identity.privateKey, indexes)
     } catch {
       return
     }
-    for (const c of frames.chunks) this.sendBinary(this.ownerPk, c.frame, c.custodyId)
-    this.sendInner(this.ownerPk, frames.done)
+    for (const c of frames.chunks) this.sendBinary(from, c.frame, c.custodyId)
+    this.sendInner(from, frames.done)
   }
 
   /** One sealed chunk frame: binary on the relay, mailboxed (never pushed)
@@ -338,7 +433,7 @@ export class CarrierPeer {
 
   sendStatus(status: { state: string; model: string; models: string[]; queue: { id: string; title: string; state: string }[]; recent?: { title: string; ok: boolean; at: number }[]; mode?: string; effort?: string; progress?: string }): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, {
+    this.fanOwner({
       kind: 'a-status',
       ts: Date.now(),
       ...status,
@@ -356,12 +451,12 @@ export class CarrierPeer {
       options: q.options.slice(0, 8).map((o) => ({ label: o.label.slice(0, 120), ...(o.desc ? { desc: o.desc.slice(0, 250) } : {}) })),
     }))
     if (clamped.some((q) => q.options.length < 2)) return
-    this.sendInner(this.ownerPk, { kind: 'a-ask', ask, msgId, questions: clamped })
+    this.fanOwner({ kind: 'a-ask', ask, msgId, questions: clamped })
   }
 
   sendTyping(on: boolean): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, { kind: 'typing', on })
+    this.fanOwner({ kind: 'typing', on })
   }
 
   /** The live-turn snapshot for the phone's activity card; null clears it.
@@ -369,14 +464,14 @@ export class CarrierPeer {
   sendLive(task: string | null, update?: LiveUpdate, timing?: { started?: number; eta?: number }): void {
     if (!this.ownerPk) return
     if (!task) {
-      this.sendInner(this.ownerPk, { kind: 'a-live', ts: Date.now() })
+      this.fanOwner({ kind: 'a-live', ts: Date.now() })
       return
     }
     const text = update?.text?.slice(-MAX_LIVE_TEXT)
     const thinking = update?.thinking?.slice(-MAX_LIVE_THINK)
     const tools = update?.tools?.slice(-MAX_LIVE_TOOLS).map((t) => ({ name: t.name.slice(0, 48), line: t.line.slice(0, 200), state: t.state.slice(0, 16), ...(t.since ? { since: t.since } : {}) }))
     const todos = update?.todos?.slice(0, MAX_LIVE_TODOS).map((t) => ({ text: t.text.slice(0, 200), state: t.state.slice(0, 16) }))
-    this.sendInner(this.ownerPk, {
+    this.fanOwner({
       kind: 'a-live',
       ts: Date.now(),
       task,
@@ -392,7 +487,7 @@ export class CarrierPeer {
   /** The worktree diff, answering an a-diff-req. Volatile like a-status. */
   sendDiff(diff: DiffPayload): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, {
+    this.fanOwner({
       kind: 'a-diff',
       ts: Date.now(),
       files: diff.files.slice(0, MAX_DIFF_FILES),
@@ -405,7 +500,7 @@ export class CarrierPeer {
   /** The Claude plan's usage meters, answering an a-usage-req. Volatile. */
   sendUsage(report: { windows: { key: string; label: string; pct: number; resetsAt?: number }[]; error?: string }): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, {
+    this.fanOwner({
       kind: 'a-usage',
       ts: Date.now(),
       windows: report.windows.slice(0, 12),
@@ -418,7 +513,7 @@ export class CarrierPeer {
    *  plan names only; credentials never leave the Mac. */
   sendAuth(view: { profiles: { email: string; sub?: string }[]; active?: string; org?: string; busy?: number; pending?: 'add'; url?: string; err?: string; note?: string }): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, {
+    this.fanOwner({
       kind: 'a-auth',
       ts: Date.now(),
       profiles: view.profiles.slice(0, MAX_AUTH_PROFILES).map((p) => ({ email: p.email.slice(0, 120), ...(p.sub ? { sub: p.sub.slice(0, 24) } : {}) })),
@@ -436,29 +531,41 @@ export class CarrierPeer {
    *  phone is watching). Volatile like a-usage: the newest board is the only one
    *  worth having, and a reconnect must not replay a gate that finished hours
    *  ago. Clamped here so the source never has to think about the wire. */
-  sendCi(report: { runs: CiRun[]; stats?: CiStats; runners?: CiRunner[]; error?: string }, notify?: boolean): void {
+  sendCi(report: { runs: CiRun[]; stats?: CiStats; runners?: CiRunner[]; error?: string }, notify?: boolean, auto?: boolean): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, {
+    this.fanOwner({
       kind: 'a-ci',
       ts: Date.now(),
       runs: report.runs.slice(0, MAX_CI_RUNS).map((r) => ({ ...r, ...(r.jobs ? { jobs: r.jobs.slice(0, MAX_CI_JOBS) } : {}) })),
       ...(report.stats ? { stats: report.stats } : {}),
       ...(report.runners?.length ? { runners: report.runners.slice(0, MAX_CI_RUNNERS) } : {}),
       ...(notify !== undefined ? { notify } : {}),
+      ...(auto !== undefined ? { auto } : {}),
       ...(report.error ? { error: report.error.slice(0, 200) } : {}),
     })
   }
 
-  sendAck(ids: string[]): void {
+  sendAck(ids: string[], to?: string): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, { kind: 'ack', ids })
+    this.sendInner(to ?? this.ownerPk, { kind: 'ack', ids })
   }
 
   // ---- host-only send verbs ----
 
   sendHostRoster(agents: { pk: string; name: string; state: string; project?: string; branch?: string }[], projects: { name: string; ws?: number }[]): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, { kind: 'a-host', ts: Date.now(), agents, projects })
+    // Clamped to the field lengths the validator accepts (as sendWs does): a
+    // project name comes from a config KEY, and one long enough to eat the
+    // frame budget would cost rows off the end of the roster — which the phone
+    // reads as agents the host forgot.
+    const rows = agents.map((a) => ({
+      pk: a.pk,
+      name: a.name.slice(0, 64),
+      state: a.state.slice(0, 16),
+      ...(a.project ? { project: a.project.slice(0, 120) } : {}),
+      ...(a.branch ? { branch: a.branch.slice(0, 120) } : {}),
+    }))
+    this.fanOwner({ kind: 'a-host', ts: Date.now(), agents: rows, projects })
   }
   /** The workspace browser's page for one project (already ordered + capped by
    *  the host; clamped here so a long registry can never overflow the frame). */
@@ -477,7 +584,7 @@ export class CarrierPeer {
 
   sendSessions(project: string, sessions: { id: string; title: string; branch?: string; updatedAt: number }[]): void {
     if (!this.ownerPk) return
-    this.sendInner(this.ownerPk, { kind: 'a-sessions', project, sessions })
+    this.fanOwner({ kind: 'a-sessions', project, sessions })
   }
 
   /** Backfill an attached session's transcript to the phone, chunked.
@@ -490,7 +597,7 @@ export class CarrierPeer {
   sendHist(sid: string, entries: { role: string; text: string; ts: number }[], baseOff = 0): boolean {
     if (!this.ownerPk || entries.length === 0) return false
     for (let off = 0; off < entries.length; off += MAX_HIST_ENTRIES)
-      this.sendInner(this.ownerPk, { kind: 'a-hist', sid, off: baseOff + off, total: baseOff + entries.length, entries: entries.slice(off, off + MAX_HIST_ENTRIES) })
+      this.fanOwner({ kind: 'a-hist', sid, off: baseOff + off, total: baseOff + entries.length, entries: entries.slice(off, off + MAX_HIST_ENTRIES) })
     return true
   }
 
@@ -502,8 +609,13 @@ export class CarrierPeer {
       return
     }
     // a file's meta wakes the phone exactly like a message does (it IS the
-    // bubble); its chunks and the done/gone control frames ride silent custody
-    const push = inner.kind === 'msg' || inner.kind === 'file-meta'
+    // bubble); its chunks and the done/gone control frames ride silent custody.
+    // `wake` (the owner's Agent-notifications switch, a-prefs) turns even those
+    // into silent custody: everything still lands in the mailbox and the chat —
+    // the phone just is not buzzed for it. The SW's mute can only soften a wake
+    // to a silent banner (Apple revokes a push that shows nothing); not asking
+    // for the wake is the only true off.
+    const push = wantsWake(inner.kind, this.opts.wake?.() ?? true)
     // volatile presence (a-status/a-live/a-diff/a-usage) isn't mailboxed —
     // and the relay layer coalesces it per kind; everything else is custody.
     const store = !VOLATILE.has(inner.kind)

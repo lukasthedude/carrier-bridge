@@ -252,6 +252,9 @@ class LiveConvo {
   private todos: { text: string; state: string }[] = []
   private liveTimer: ReturnType<typeof setTimeout> | null = null
   private liveDirty = false
+  /** background work the CLI reports live (a `run_in_background` Bash, a
+   *  backgrounded agent) — a level signal with replace semantics, per process */
+  private bgTasks = 0
 
   constructor(
     sdk: Sdk,
@@ -451,6 +454,7 @@ class LiveConvo {
     switch (msg.type) {
       case 'system':
         if (msg.subtype === 'init' && msg.session_id) this.ctx.onSessionId(String(msg.session_id))
+        else if (msg.subtype === 'background_tasks_changed') this.bgTasks = msg.tasks.length
         return
       case 'stream_event': {
         if (msg.parent_tool_use_id) return // subagent chatter
@@ -507,6 +511,9 @@ class LiveConvo {
         return
       }
       case 'result': {
+        // A turn the model never ran cannot be the answer to anything the owner
+        // asked (see isPhantomResult): keep waiting for the one that is.
+        if (isPhantomResult(msg)) return
         const t = this.turn
         this.turn = null
         this.text = ''
@@ -546,6 +553,14 @@ class LiveConvo {
       return { behavior: 'allow', updatedInput: { ...input, answers } }
     }
     if (toolName === 'ExitPlanMode') {
+      // THE PLAN REACHES THE PHONE FIRST. In quiet ('final') progress mode
+      // nothing streamed precedes this call, so the owner used to get
+      // "Approve the plan and start building?" with no plan in sight —
+      // approving was a leap of faith, which is the whole complaint. The tool's
+      // own input carries the finished markdown; hand it over as the plan
+      // artifact, then ask.
+      const plan = typeof input['plan'] === 'string' ? input['plan'].trim() : ''
+      if (plan) ctx.onPlan?.(plan)
       // plan-mode exit reads as a decision, not a tool: approve = build it now
       const answer = await ctx.onAsk([{ q: 'Approve the plan and start building?', options: [{ label: 'Approve' }, { label: 'Keep planning' }] }])
       return /^(approve|yes|y|ok|okay|build|1)$/i.test(answer.trim())
@@ -597,7 +612,14 @@ class LiveConvo {
     if (this.idleTimer) clearTimeout(this.idleTimer)
     const min = this.ctx.idleMinutes ?? IDLE_DEFAULT_MIN
     this.idleTimer = setTimeout(() => {
-      if (!this.turn) this.release() // release() kill()s us; resume revives context
+      if (this.turn) return
+      // Background work dies with the process: a gate watch the agent started
+      // and promised to report on was being killed here at the 15-minute mark,
+      // and the next task then woke a CLI that greeted it with the orphan (the
+      // phantom result above). Stay warm while any of it runs — the check comes
+      // round again in another idle window; an agent close still kills outright.
+      if (this.bgTasks > 0) return this.armIdle()
+      this.release() // release() kill()s us; resume revives context
     }, Math.max(1, min) * 60_000)
   }
 }
@@ -639,6 +661,20 @@ export function turnResultText(
   // success (interrupt) stays an honest "Stopped."
   const answer = ok && progress === 'final' ? lastText.trim() : ''
   return { ok, text: answer || (ok ? 'Done.' : 'Stopped.') }
+}
+
+/** A `result` that answers NOTHING the owner asked. The CLI files exactly one
+ *  result per turn — except on RESUME: a process that died with a background
+ *  task still running (a CI watch, a long build) finds the orphan on its way
+ *  up, files a synthetic "stopped" notification as a turn of its own, and ends
+ *  that turn at once — no model call (`num_turns` 0), empty text — BEFORE the
+ *  prompt that woke it is answered. Taken at face value it resolved the
+ *  owner's task as a bare "✅ Done." and the real answer, arriving next, landed
+ *  on whatever task came after (or on nobody), so "send it again" worked and
+ *  the first ask evaporated. Proven by probe (.context/probe, 2026-08-23).
+ *  Pure and exported for tests. */
+export function isPhantomResult(msg: { subtype: string; is_error?: boolean; num_turns?: number; result?: unknown }): boolean {
+  return msg.subtype === 'success' && !msg.is_error && msg.num_turns === 0 && !(typeof msg.result === 'string' && msg.result.trim())
 }
 
 function describeTool(toolName: string, input: Record<string, unknown>): string {

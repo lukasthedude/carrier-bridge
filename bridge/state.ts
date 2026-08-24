@@ -120,12 +120,40 @@ export interface AgentRecord {
 export interface CiPrefs {
   watch?: boolean
   notify?: boolean
+  /** the gate babysitter — keep a red/stuck gate retrying (and hand a real red
+   *  to the branch's agent) until it lands or a budget says stop. Default ON:
+   *  the whole point is the 3am gate nobody is watching. */
+  auto?: boolean
 }
+
+/** The owner's wake preferences (a-prefs). `wake` false = the phone's Agent-
+ *  notifications switch is off: agents still send everything, mailboxed, but
+ *  never ask the relay for a push. Host-level on purpose — it covers every
+ *  agent, including ones minted long after the switch was flipped. */
+export interface OwnerPrefs {
+  wake?: boolean
+}
+
+/** The owner's linked-device roster (their dev-list, adopted from the PINNED
+ *  identity only). This is what makes CC Remote multi-device: every agent and
+ *  host frame fans to these pks alongside the owner, and frames FROM them are
+ *  honored as the owner's — type on the phone, watch on the iPad, answer from
+ *  either. Epoch-guarded like the PWA's own adoption; capped, and never allowed
+ *  to contain the owner (the fan adds them separately). */
+export interface OwnerDevices {
+  epoch: number
+  pks: string[]
+}
+export const MAX_OWNER_DEVICES = 8
 
 interface HostPersisted {
   ownerPk: string | null
   agents: AgentRecord[]
   ci?: CiPrefs
+  prefs?: OwnerPrefs
+  ownerDevices?: OwnerDevices
+  /** gate-babysitter fix rounds, per branch (see fixRounds) */
+  ciFix?: Record<string, { n: number; at: number }>
 }
 
 export function taskTitle(text: string): string {
@@ -156,7 +184,28 @@ export class HostState {
   clearOwner(): void {
     this.s.ownerPk = null
     this.s.agents = [] // a newly paired owner starts with an empty fleet
+    this.s.ownerDevices = undefined // …and their own device roster
     this.store.flushSync()
+  }
+
+  /** Adopt the owner's dev-list. Same epoch discipline as the PWA: an older
+   *  epoch is a stale mailbox copy and never rolls the roster back; equal is
+   *  the repair re-offer of what we hold. Returns whether anything changed
+   *  (the caller re-announces so a fresh device gets the fleet promptly). */
+  adoptOwnerDevices(epoch: number, pks: string[]): boolean {
+    if (!Number.isFinite(epoch) || epoch < 0) return false
+    const cur = this.s.ownerDevices
+    if (cur && epoch < cur.epoch) return false
+    const clean = [...new Set(pks)].filter((pk) => pk && pk !== this.s.ownerPk).slice(0, MAX_OWNER_DEVICES)
+    if (cur && epoch === cur.epoch && cur.pks.length === clean.length && cur.pks.every((pk, i) => pk === clean[i])) return false
+    this.s.ownerDevices = { epoch, pks: clean }
+    this.store.flushSync()
+    return true
+  }
+
+  /** The extra devices every owner-directed frame fans to (never the owner). */
+  ownerDevicePks(): string[] {
+    return this.s.ownerDevices?.pks ?? []
   }
 
   get ci(): CiPrefs {
@@ -164,9 +213,43 @@ export class HostState {
   }
   setCi(p: CiPrefs): void {
     const next = { ...this.ci, ...p }
-    if (next.watch === this.ci.watch && next.notify === this.ci.notify) return
+    if (next.watch === this.ci.watch && next.notify === this.ci.notify && next.auto === this.ci.auto) return
     this.s.ci = next
     this.store.flushSync()
+  }
+
+  /** Per-branch fix-round counter for the gate babysitter — persisted so a
+   *  bridge restart can't reset the budget and loop the same red for ever.
+   *  Pruned by age on write; cleared when the branch's gate lands green. */
+  fixRounds(key: string): number {
+    return this.s.ciFix?.[key]?.n ?? 0
+  }
+  noteFixRound(key: string): void {
+    const now = Date.now()
+    const cur: Record<string, { n: number; at: number }> = {}
+    for (const [k, v] of Object.entries(this.s.ciFix ?? {})) if (now - v.at < 3 * 24 * 60 * 60_000) cur[k] = v
+    cur[key] = { n: (cur[key]?.n ?? 0) + 1, at: now }
+    this.s.ciFix = cur
+    this.store.flushSync()
+  }
+  clearFixRounds(key: string): void {
+    if (!this.s.ciFix?.[key]) return
+    delete this.s.ciFix[key]
+    this.store.flushSync()
+  }
+
+  get prefs(): OwnerPrefs {
+    return this.s.prefs ?? {}
+  }
+  setPrefs(p: OwnerPrefs): void {
+    const next = { ...this.prefs, ...p }
+    if (next.wake === this.prefs.wake) return
+    this.s.prefs = next
+    this.store.flushSync()
+  }
+  /** May an agent's message ask for a push? On unless the owner said otherwise. */
+  wakeOn(): boolean {
+    return this.prefs.wake !== false
   }
 
   get agents(): AgentRecord[] {

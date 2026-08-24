@@ -5,12 +5,12 @@
 
 import { statSync } from 'node:fs'
 import { basename } from 'node:path'
-import { MAX_HOST_AGENTS, MAX_HOST_WS } from '../src/protocol'
+import { fitHostRoster, MAX_HOST_AGENTS, MAX_HOST_WS } from '../src/protocol'
 import { generateIdentity, randomBytes, toB64u } from '../src/crypto'
 import { AgentRuntime } from './agent'
 import type { AuthApi, AuthView } from './auth'
 import type { ConductorBounce } from './bounce'
-import { GH_FAILS_OFF, runnerAlert, type CiSource } from './ci'
+import { GH_FAILS_OFF, runnerAlert, type CiSource, babysitVerdict, SITTER_MAX_ATTEMPTS, SITTER_MAX_FIXES, type SitterMarks } from './ci'
 import { mirrorWindows, type BridgeConfig, type ProjectSpec } from './config'
 import { CarrierPeer, type PeerHandlers } from './peer'
 import type { ClaudeRunner } from './runner'
@@ -45,6 +45,14 @@ const MIRROR_ON_CONNECT_MIN_MS = 10_000
 // which grows a registry and watches the windows slide.
 const MIRROR_LIVE_MAX = Number(process.env['CARRIER_BRIDGE_MIRROR_LIVE_MAX']) || 0 // 0 = config/default
 const ARCHIVED_ADOPT_MAX = Number(process.env['CARRIER_BRIDGE_ARCHIVED_MAX']) || 0 // 0 = config/default
+/** New live mirrors this Mac may mint per minute. Adopting a workspace REGISTERS
+ *  a fresh identity with the relay, and thecarrier.org's brake allows 200 new
+ *  accounts an hour for EVERYONE (REG_GLOBAL_MAX). Raising mirrorLive from 24 to
+ *  128 on a big registry would otherwise mint a hundred in a single pass — half
+ *  the world's signups for the rest of the hour, and reg-limit backoffs here.
+ *  Paced, the fleet fills over a few minutes instead. Archived parking is free
+ *  (a record, no socket), so only this loop counts. Env-tunable for the suite. */
+const ADOPT_PER_MIN = Number(process.env['CARRIER_BRIDGE_ADOPT_PER_MIN']) || 12
 // A mailbox-delayed account op must not fire hours later (same guard as the
 // engine's cancel/steer). Pasting the sign-in code is exempt — the browser leg
 // legitimately takes minutes, and it's gated on a sign-in actually pending.
@@ -83,6 +91,10 @@ export class HostController implements PeerHandlers {
   private wsCounts = new Map<string, number>()
   /** the live/archived mirror windows (config, env-overridable for tests) */
   private readonly windows: { live: number; archived: number }
+  /** the adoption pace: when the current minute started, and how many new live
+   *  mirrors it has minted. Kept by TIME rather than per pass — the registry
+   *  watch can fire a pass a second, so a per-pass cap paces nothing. */
+  private adoptWindow = { at: 0, n: 0 }
 
   constructor(
     private state: HostState,
@@ -105,6 +117,20 @@ export class HostController implements PeerHandlers {
       private: config.private,
       caps: ['cc', 'host'],
       ownerPk: state.ownerPk,
+      // CC multidevice: the owner's dev-list, adopted here (host peer) and read
+      // at send time by EVERY peer — agents included, via the shared HostState.
+      ownerDevices: () => state.ownerDevicePks(),
+      onDevList: (epoch, pks) => {
+        if (!this.state.adoptOwnerDevices(epoch, pks)) return
+        // A device just joined (or left): hand the newcomers the world the
+        // primary already has — roster, and each agent re-hellos + re-announces
+        // status on its own next beat.
+        this.announceRoster()
+        for (const rt of this.agents.values()) {
+          rt.peer.refan()
+          rt.poke() // fanned a-status: the new device's rows go live at once
+        }
+      },
       onOwnerPin: (pk) => {
         state.setOwner(pk)
         // agents born before the pairing (the mirror adopts at boot) have no
@@ -204,7 +230,7 @@ export class HostController implements PeerHandlers {
     // the host chat isn't for tasks — nudge toward creating an agent
     this.host.sendText('This is your Mac. Tap ＋ New agent to start one, then send it tasks.')
   }
-  onSpawn(spawn: { project: string; branch?: string; attach?: string; ws?: string }): void {
+  onSpawn(spawn: { project: string; branch?: string; attach?: string; ws?: string; mode?: string; progress?: string }): void {
     if (spawn.ws) void this.openWorkspace(spawn.project, spawn.ws)
     else void this.spawn(spawn)
   }
@@ -237,13 +263,31 @@ export class HostController implements PeerHandlers {
     void this.refreshCi()
     this.armCiWatch()
   }
-  onCiCtl(ctl: { ts: number; op: 'cancel' | 'rerun' | 'notify'; key?: string; on?: boolean }): void {
+  /** The owner's wake preferences (the phone's Agent-notifications switch).
+   *  Idempotent and re-asserted (the phone repeats it on each roster it sees),
+   *  so a Mac paired after the switch was flipped still converges. */
+  onPrefs(p: { ts: number; wake: boolean }): void {
+    this.state.setPrefs({ wake: p.wake })
+  }
+
+  onCiCtl(ctl: { ts: number; op: 'cancel' | 'rerun' | 'notify' | 'auto'; key?: string; on?: boolean }): void {
     if (ctl.op === 'notify') {
       this.state.setCi({ notify: ctl.on === true })
       void this.refreshCi(false)
       return
     }
+    if (ctl.op === 'auto') {
+      this.state.setCi({ auto: ctl.on === true })
+      void this.refreshCi(false)
+      return
+    }
     if (Date.now() - ctl.ts > CI_CTL_STALE_MS || !ctl.key) return
+    // The owner's own stop button is a VALID reason to stay stopped: make sure
+    // the sitter can't mistake this cancel for one of its stuck-restarts.
+    if (ctl.op === 'cancel') {
+      const marks = this.sitter.get(ctl.key)
+      if (marks) delete marks.restartRun
+    }
     void this.ci.ctl(ctl.op, ctl.key).then((note) => {
       if (note) this.host.sendQuietText(`⚙️ ${note}`)
       return this.refreshCi(true)
@@ -260,10 +304,66 @@ export class HostController implements PeerHandlers {
   /** Fetch the board, hand it to the phone, and ping when a row LANDED. */
   private async refreshCi(force = false): Promise<void> {
     const report = await this.ci.fetch(force)
-    this.host.sendCi(report, this.state.ci.notify !== false)
+    this.host.sendCi(report, this.state.ci.notify !== false, this.state.ci.auto !== false)
     this.announceCiLandings(report.runs)
     this.announceCiRunners(report.runners ?? [])
+    await this.babysitCi()
     this.armCiWatch()
+  }
+
+  /** The gate babysitter: keep tonight's gates moving with nobody watching.
+   *  Policy is pure (babysitVerdict); this is only the wiring — re-run, cancel
+   *  a wedged run, hand a real red to the branch's agent, and say out loud the
+   *  one time it stops. Budgets are restart-proof: re-runs count via GitHub's
+   *  own run_attempt, fix rounds persist in host.json. */
+  private sitter = new Map<string, SitterMarks>()
+  private async babysitCi(): Promise<void> {
+    if (this.state.ci.auto === false || this.state.ci.watch !== true) return
+    const now = Date.now()
+    for (const run of this.ci.boardRows()) {
+      // a landed gate settles every debt: fresh budgets if the branch reddens again
+      if (run.state === 'passed' || run.state === 'merged' || run.state === 'live') {
+        this.state.clearFixRounds(run.key)
+        this.sitter.delete(run.key)
+        continue
+      }
+      const marks = this.sitter.get(run.key) ?? {}
+      const owner = [...this.agents.values()].find((rt) => rt.rec.branch === run.key && !rt.rec.archived)
+      const v = babysitVerdict(run, marks, this.state.fixRounds(run.key), !!owner, now)
+      if (v.act === 'none') continue
+      this.sitter.set(run.key, marks)
+      if (v.act === 'rerun') {
+        marks.actedRun = run.runId
+        marks.actedAttempt = run.attempt ?? 1
+        await this.ci.ctl('rerun', run.key)
+        this.host.sendQuietText(`🔁 Gate red on ${run.branch} (${v.note}). Re-running the failed jobs.`)
+      } else if (v.act === 'cancel') {
+        marks.actedRun = run.runId
+        marks.actedAttempt = run.attempt ?? 1
+        marks.restartRun = run.runId
+        await this.ci.ctl('cancel', run.key)
+        this.host.sendQuietText(`⏱ Gate on ${run.branch} looks stuck (${v.note}). Restarting it.`)
+      } else if (v.act === 'rerun-after-cancel') {
+        delete marks.restartRun
+        await this.ci.ctl('rerun', run.key)
+        this.host.sendQuietText(`🔁 Restarted the wedged gate on ${run.branch}.`)
+      } else if (v.act === 'fix' && owner) {
+        marks.fixedRun = run.runId
+        marks.fixedAttempt = run.attempt ?? 1
+        this.state.noteFixRound(run.key)
+        const broke = run.jobs?.find((j) => j.state === 'failure')
+        const what = broke ? `${broke.name}${broke.step ? ` — ${broke.step}` : ''}` : 'see the run log'
+        owner.fixTask(
+          `The CI gate on this branch (${run.branch}) is red after ${run.attempt ?? SITTER_MAX_ATTEMPTS} runs, so it is not a flake. Failing: ${what}. ` +
+            `Get the real error with \`gh run view ${run.runId ?? ''} --log-failed\`, fix it in this worktree, commit and push (never to main) — the push starts a fresh gate; watch it with \`npm run gate:cloud -- --watch\` until it is green. ` +
+            `If the log shows an infra death instead (runner shut down mid-suite), \`gh run rerun ${run.runId ?? ''} --failed\` is the right move.`,
+        )
+        this.host.sendText(`🔧 Gate on ${run.branch} stayed red (${v.note}). Handed it to “${owner.rec.name}” to diagnose and fix.`)
+      } else if (v.act === 'stop') {
+        marks.stoppedRun = run.runId
+        this.host.sendText(`🛑 Gate on ${run.branch}: stopped retrying — ${v.reason}. It needs you.`, 'done')
+      }
+    }
   }
 
   /** The other thing worth a buzz: a BOX going down with work queued for it.
@@ -329,13 +429,13 @@ export class HostController implements PeerHandlers {
     this.announceCiRunners(report.runners ?? [])
     // Volatile: a phone that isn't watching drops this, and one that is gets a
     // live board without polling. Either way nothing is stored for it.
-    this.host.sendCi(report, this.state.ci.notify !== false)
+    this.host.sendCi(report, this.state.ci.notify !== false, this.state.ci.auto !== false)
     this.armCiWatch()
   }
 
   // ---- fleet ops ----
 
-  private async spawn(spawn: { project: string; branch?: string; attach?: string }): Promise<void> {
+  private async spawn(spawn: { project: string; branch?: string; attach?: string; mode?: string; progress?: string }): Promise<void> {
     const spec = this.config.projects[spawn.project]
     if (!spec) {
       this.host.sendText(`No project “${spawn.project}”. Configured: ${Object.keys(this.config.projects).join(', ') || '(none)'}`)
@@ -392,6 +492,10 @@ export class HostController implements PeerHandlers {
       // the owner made this one from the phone — never a mirror-window candidate
       pinned: true,
       activeAt: Date.now(),
+      // The phone's setup sheet picked how this agent works — seed the record
+      // so the engine is BORN with it (no a-ctl racing the first task).
+      ...(spawn.mode ? { mode: spawn.mode } : {}),
+      ...(spawn.progress ? { progress: spawn.progress } : {}),
       queue: [],
     }
     this.state.addAgent(rec)
@@ -561,8 +665,10 @@ export class HostController implements PeerHandlers {
         pk: rt.pk,
         name: rt.rec.name,
         state: rt.state, // includes desktop-driven busy, not just our own queue
-        ...(rt.rec.project ? { project: rt.rec.project } : {}),
-        ...(rt.rec.branch ? { branch: rt.rec.branch } : {}),
+        // sliced to what the wire accepts BEFORE the fit below measures it —
+        // a project name is a config key, with no length of its own
+        ...(rt.rec.project ? { project: rt.rec.project.slice(0, 120) } : {}),
+        ...(rt.rec.branch ? { branch: rt.rec.branch.slice(0, 120) } : {}),
       }))
     // Archived agents ride along with state:'archived' (a loose enum value) so
     // the phone can park a workspace archived ON THE DESKTOP without ever
@@ -574,11 +680,13 @@ export class HostController implements PeerHandlers {
         pk: a.pk,
         name: a.name,
         state: 'archived',
-        ...(a.project ? { project: a.project } : {}),
-        ...(a.branch ? { branch: a.branch } : {}),
+        ...(a.project ? { project: a.project.slice(0, 120) } : {}),
+        ...(a.branch ? { branch: a.branch.slice(0, 120) } : {}),
       }))
     const all = [...live, ...archived]
-    const agents = all.slice(0, MAX_HOST_AGENTS)
+    // The cut is by COUNT and by BYTES: the roster travels as one v1 frame, and
+    // one over the frame cap is dropped unread — the whole fleet, not the tail.
+    const agents = fitHostRoster(all)
     if (all.length > agents.length) console.error(`[host] roster over the cap: ${all.length} agents, announcing ${agents.length} (the rest drop from the phone until the fleet shrinks)`)
     const projects = Object.keys(this.config.projects).map((name) => {
       const ws = this.wsCounts.get(name)
@@ -760,12 +868,18 @@ export class HostController implements PeerHandlers {
         .sort((a, b) => b.at - a.at)
       const window = candidates.slice(0, this.windows.live)
       const inWindow = new Set(window.map((c) => c.ws.path))
+      let paced = false
       for (const { project, spec, ws, cache, rec, at } of window) {
         if (rec) continue // already mirrored — it stays
         if (liveCount() >= MAX_HOST_AGENTS) break
+        if (!this.mayAdopt()) {
+          paced = true
+          break
+        }
         this.adoptWorkspace(project, ws, await this.wsName(ws, project, spec, cache), { activeAt: at })
         changed = true
       }
+      if (paced) console.error(`[host] mirroring a workspace at a time (${ADOPT_PER_MIN}/min): each one registers a new identity with the relay — the rest arrive over the next few minutes`)
       for (const { rec } of candidates.slice(this.windows.live)) {
         if (!rec || rec.archived || inWindow.has(rec.cwd)) continue
         this.agents.get(rec.pk)?.stop()
@@ -845,6 +959,17 @@ export class HostController implements PeerHandlers {
    *  runtime, worktree and transcript all arrive with a Restore. `pinned` =
    *  the owner asked for this one by name (the workspace browser): it is theirs
    *  to close, never the live window's to swap out. Returns the record. */
+  /** May the mirror mint one more live agent this minute? (see ADOPT_PER_MIN).
+   *  Consumes the slot when it says yes. Only the MIRROR asks: a workspace the
+   *  owner spawned or opened from the phone is one identity they waited for. */
+  private mayAdopt(): boolean {
+    const now = Date.now()
+    if (now - this.adoptWindow.at >= 60_000) this.adoptWindow = { at: now, n: 0 }
+    if (this.adoptWindow.n >= ADOPT_PER_MIN) return false
+    this.adoptWindow.n++
+    return true
+  }
+
   private adoptWorkspace(project: string, ws: ConductorWorkspace, name: string, opts: { parked?: boolean; pinned?: boolean; activeAt?: number } = {}): AgentRecord {
     const kp = generateIdentity()
     const rec: AgentRecord = {

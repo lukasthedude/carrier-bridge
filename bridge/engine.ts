@@ -231,7 +231,10 @@ export class Engine implements PeerHandlers {
       const pending = [...this.state.pendingImages, path].slice(-MAX_PENDING_IMAGES)
       this.state.setPendingImages(pending)
       // Quiet ack (no push): the image is in hand and rides the next prompt.
-      this.peer.sendQuietText(pending.length === 1 ? '🖼 Got the image — it rides along with your next message.' : `🖼 Got it — ${pending.length} images ride along with your next message.`)
+      // One line either way now that the phone stages images INTO the send:
+      // usually the prompt claims them milliseconds later, so "your next
+      // message" would already be wrong by the time anyone reads it.
+      this.peer.sendQuietText(pending.length === 1 ? '🖼 Image attached.' : `🖼 ${pending.length} images attached.`)
     } catch {
       /* a corrupt slice set is dropped; the phone still shows its local copy */
     }
@@ -251,6 +254,13 @@ export class Engine implements PeerHandlers {
   }
 
   // ---- queue / lifecycle ----
+
+  /** Queue a task from the RUNTIME itself (the gate babysitter): never routed
+   *  through onOwnerMessage, so it can't be swallowed as the answer to a
+   *  pending ask, and never mistaken for a check-in. */
+  enqueueSystemTask(text: string): void {
+    this.enqueue(`sit.${toB64u(randomBytes(6))}`, text)
+  }
 
   private enqueue(id: string, text: string): void {
     const body = text.trim()
@@ -343,6 +353,9 @@ export class Engine implements PeerHandlers {
         this.peer.sendLive(task.id, update, this.liveTiming())
       },
       onAsk: (questions) => this.ask(task, questions),
+      // The plan artifact rides QUIET (the ask right behind it carries the
+      // wake) and tagged, so the phone draws the plan card.
+      onPlan: (md) => void this.peer.sendPlan(md),
       classify: (tool, input) => (this.currentMode === 'auto' ? 'auto' : classifyTool(tool, input, cwd)),
       // The agent hands the owner a file (a PDF it rendered, a chart, a log):
       // it rides the ordinary file lane to the phone as a bubble in this chat.

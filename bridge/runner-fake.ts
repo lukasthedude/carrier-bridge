@@ -5,6 +5,8 @@
 //   long: N        → an N-char result (exercises reply chunking)
 //   progress: X    → emits one progress note, result X
 //   ask: Q | A;B   → one question round-trip, result "answered: <answer>"
+//   plan: MD       → hands the owner the plan artifact (onPlan), then the
+//                    ExitPlanMode-shaped approval ask; result "planned: <answer>"
 //   sleep: N       → wait N ms, interruptible (result "cancelled" if stopped)
 //   tools: A;B | X → live snapshots (each tool run→ok, streaming text, todos),
 //                    then result X (exercises the a-live path)
@@ -71,6 +73,11 @@ export class FakeRunner implements ClaudeRunner {
       const options = (opts ?? 'Yes;No').split(';').map((s) => ({ label: s.trim() })).filter((o) => o.label)
       const answer = await ctx.onAsk([{ q: (q ?? 'Which?').trim(), options }])
       return fin(true, `answered: ${answer}`)
+    }
+    if (verb === 'plan') {
+      ctx.onPlan?.(rest.trim() || '## Plan\n1. step one\n2. step two')
+      const answer = await ctx.onAsk([{ q: 'Approve the plan and start building?', options: [{ label: 'Approve' }, { label: 'Keep planning' }] }])
+      return fin(true, `planned: ${answer}`)
     }
     if (verb === 'sleep') {
       const ms = Number(rest) || 1000

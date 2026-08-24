@@ -48,6 +48,10 @@ export interface RunContext {
   onLive?(update: LiveUpdate): void
   /** ask the owner and resolve with their answer text; rejects if cancelled */
   onAsk(questions: AskQuestion[]): Promise<string>
+  /** the agent finished a PLAN (plan mode's whole product): hand the markdown
+   *  to the owner BEFORE the approval ask, so "Approve the plan?" never arrives
+   *  with no plan in sight (quiet progress mode streamed nothing ahead of it) */
+  onPlan?(md: string): void
   /** ask-on-risky verdict for a tool call */
   classify(toolName: string, input: Record<string, unknown>): 'auto' | 'ask'
   /** hand the owner a file — it lands in this chat on the phone as a normal

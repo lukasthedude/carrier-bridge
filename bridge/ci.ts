@@ -35,7 +35,7 @@
 // `gh` must not spawn a process every minute for ever.
 
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { cpus, homedir, loadavg, totalmem } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -93,6 +93,9 @@ export interface RawRun {
   updated_at?: string
   display_title?: string
   html_url?: string
+  /** GitHub's own re-run counter (1 = first try) — the babysitter's rerun
+   *  budget, chosen BECAUSE it survives bridge restarts and rewrites. */
+  run_attempt?: number
 }
 export interface RawJob {
   name: string
@@ -186,6 +189,8 @@ export interface BoxSpec {
 export interface BoardRow extends CiRun {
   runId?: number
   slug?: string
+  /** the run's attempt number (GitHub `run_attempt`; 1 = first try) */
+  attempt?: number
 }
 
 const ms = (iso?: string | null): number => {
@@ -438,6 +443,7 @@ export function buildBoard(input: BoardInput): BoardRow[] {
       state,
       startedAt: started,
       runId: run.id,
+      ...(typeof run.run_attempt === 'number' ? { attempt: run.run_attempt } : {}),
       ...(pr?.title || run.display_title ? { title: (pr?.title || run.display_title)!.slice(0, 200) } : {}),
       ...(run.head_sha ? { sha: run.head_sha.slice(0, 8) } : {}),
       ...(tier ? { tier } : {}),
@@ -648,6 +654,95 @@ export function learn(history: CiHistoryEntry[], rows: BoardRow[]): CiHistoryEnt
   return [...byId.values()].sort((a, b) => b.at - a.at).slice(0, HISTORY_MAX)
 }
 
+// ---------- the gate babysitter (policy is PURE; the host wires it) ----------
+//
+// The 3am contract: a red or wedged gate must keep working itself out — re-run
+// the failed jobs (this repo's reds are usually flakes/contention: see
+// carrier-known-ci-flakes), restart a run that is visibly stuck, and when the
+// red is REAL, hand the branch back to the agent that built it with the
+// failing job in hand. It only ever stops for a reason it can say out loud:
+// the budget is spent, the owner cancelled, or nobody owns the branch.
+/** attempts = GitHub's run_attempt: the original run + two automatic re-runs. */
+export const SITTER_MAX_ATTEMPTS = 3
+/** fix-it-yourself rounds per branch (persisted on the host, restart-proof). */
+export const SITTER_MAX_FIXES = 2
+/** a running gate is STUCK past max(this, 2.5x its expected duration) */
+export const SITTER_STUCK_FLOOR_MS = 90 * 60_000
+/** leave ancient board rows alone — the sitter is for tonight's work, not for
+ *  re-litigating last week's reds the moment the bridge restarts */
+export const SITTER_HORIZON_MS = 24 * 60 * 60_000
+
+export interface SitterMarks {
+  /** run+attempt already acted on (rerun/cancel dedupe across ticks) */
+  actedRun?: number
+  actedAttempt?: number
+  /** a stuck run we cancelled ourselves — rerun it when 'cancelled' shows */
+  restartRun?: number
+  /** fix task already dispatched for this run+attempt */
+  fixedRun?: number
+  fixedAttempt?: number
+  /** the stop was announced — say it once, not every tick */
+  stoppedRun?: number
+}
+
+export type SitterVerdict =
+  | { act: 'none' }
+  | { act: 'rerun'; note: string }
+  | { act: 'cancel'; note: string }
+  | { act: 'rerun-after-cancel' }
+  | { act: 'fix'; note: string }
+  | { act: 'stop'; reason: string }
+
+/** PURE: one board row → what the sitter should do this tick. `fixes` is the
+ *  persisted per-branch fix count; `agentOwns` = a live agent's worktree is on
+ *  this branch. Deduped via `marks` so a verdict fires once per (run, attempt). */
+export function babysitVerdict(
+  run: { key: string; state: string; startedAt: number; eta?: number; runId?: number; attempt?: number },
+  marks: SitterMarks,
+  fixes: number,
+  agentOwns: boolean,
+  now: number,
+): SitterVerdict {
+  if (!run.runId || now - run.startedAt > SITTER_HORIZON_MS) return { act: 'none' }
+  const attempt = run.attempt ?? 1
+
+  // A cancelled run is someone's DECISION — the owner's stop button is a valid
+  // reason and stays stopped. The one exception is a cancel the sitter itself
+  // issued to un-wedge a stuck run: that one restarts.
+  if (run.state === 'cancelled') {
+    if (marks.restartRun === run.runId) return { act: 'rerun-after-cancel' }
+    return { act: 'none' }
+  }
+
+  if (run.state === 'running') {
+    const ceiling = Math.max(SITTER_STUCK_FLOOR_MS, run.eta ? run.eta * 2.5 : 0)
+    if (now - run.startedAt <= ceiling) return { act: 'none' }
+    if (marks.actedRun === run.runId && marks.actedAttempt === attempt) return { act: 'none' }
+    if (attempt >= SITTER_MAX_ATTEMPTS) return marks.stoppedRun === run.runId ? { act: 'none' } : { act: 'stop', reason: `still wedged after ${attempt} attempts` }
+    return { act: 'cancel', note: `${Math.round((now - run.startedAt) / 60_000)}m in, ~${Math.round((run.eta ?? 0) / 60_000) || '?'}m expected` }
+  }
+
+  if (run.state !== 'failed') return { act: 'none' }
+
+  // Red. Re-run while the budget lasts — the cheap, usually-right move…
+  if (attempt < SITTER_MAX_ATTEMPTS) {
+    if (marks.actedRun === run.runId && marks.actedAttempt === attempt) return { act: 'none' }
+    return { act: 'rerun', note: `attempt ${attempt} of ${SITTER_MAX_ATTEMPTS}` }
+  }
+  // …then it is a REAL red: hand it to whoever built the branch.
+  if (agentOwns && fixes < SITTER_MAX_FIXES) {
+    if (marks.fixedRun === run.runId && marks.fixedAttempt === attempt) return { act: 'none' }
+    return { act: 'fix', note: `red ${attempt} times` }
+  }
+  if (marks.stoppedRun === run.runId) return { act: 'none' }
+  return {
+    act: 'stop',
+    reason: !agentOwns
+      ? `red ${attempt} times and no agent owns this branch any more`
+      : `still red after ${attempt} runs and ${fixes} fix ${fixes === 1 ? 'round' : 'rounds'}`,
+  }
+}
+
 // ------------------------------------------------------------------ the source
 
 /** `gh` under launchd has whatever PATH the plist gave it, and this Mac keeps
@@ -702,6 +797,16 @@ export class CiSource {
     return this.rows.some((r) =>
       r.state === 'running' || r.state === 'queued' || r.state === 'deploying' ||
       (r.state === 'merged' && !!r.mergedAt && now - r.mergedAt < DEPLOY_WATCH_MS))
+  }
+
+  /** The un-stripped board (run ids, attempts) — the babysitter's view. */
+  boardRows(): BoardRow[] {
+    return this.rows
+  }
+
+  /** For the fake source: hand the sitter a scripted board. */
+  protected adoptRows(rows: BoardRow[]): void {
+    this.rows = rows
   }
 
   async fetch(force = false): Promise<CiReport> {
@@ -769,7 +874,7 @@ export class CiSource {
    *  the wire copy, which has neither. */
   private settle(rows: BoardRow[], runners: CiRunner[], extra: { error?: string }): CiReport {
     this.rows = rows
-    const clean = rows.map(({ runId: _id, slug: _slug, ...rest }) => rest)
+    const clean = rows.map(({ runId: _id, slug: _slug, attempt: _attempt, ...rest }) => rest)
     const stats = statsFrom(this.history)
     this.cached = { runs: clean, ...(stats ? { stats } : {}), ...(runners.length ? { runners } : {}), ...extra }
     this.cachedAt = Date.now()
@@ -941,7 +1046,35 @@ export function friendlyGhError(raw: string): string {
 
 /** Deterministic source for tests and the fake runner: one of every state. */
 export class FakeCiSource extends CiSource {
+  /** Tests steer the fake board through a FILE beside the bridge state
+   *  (`fake-ci.json`: `{ runs: BoardRow[] }`): those rows replace the canned
+   *  ones AND feed boardRows(), so the gate babysitter runs against them; every
+   *  ctl lands in `fake-ci-ctl.log`, one `<op> <key>` line per call. */
+  constructor(
+    projects: Record<string, ProjectSpec>,
+    private readonly fakeDir: string,
+    macName?: string,
+  ) {
+    super(projects, fakeDir, macName)
+  }
+
+  private fakeRows(): BoardRow[] | null {
+    try {
+      const raw = JSON.parse(readFileSync(join(this.fakeDir, 'fake-ci.json'), 'utf8')) as { runs?: BoardRow[] }
+      return raw.runs ?? null
+    } catch {
+      return null
+    }
+  }
+
   override async fetch(): Promise<CiReport> {
+    const scripted = this.fakeRows()
+    if (scripted) {
+      this.adoptRows(scripted)
+      const clean = scripted.map(({ runId: _id, slug: _slug, attempt: _attempt, ...rest }) => rest)
+      return { runs: clean }
+    }
+    this.adoptRows([])
     const now = Date.now()
     return {
       runs: [
@@ -956,7 +1089,12 @@ export class FakeCiSource extends CiSource {
       ],
     }
   }
-  override async ctl(): Promise<string> {
+  override async ctl(op: 'cancel' | 'rerun', key: string): Promise<string> {
+    try {
+      appendFileSync(join(this.fakeDir, 'fake-ci-ctl.log'), `${op} ${key}\n`)
+    } catch {
+      /* the log is a test aid, never load-bearing */
+    }
     return 'ok'
   }
 }

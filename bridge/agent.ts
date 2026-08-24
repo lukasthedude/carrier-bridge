@@ -43,6 +43,17 @@ export class AgentRuntime {
 
   private readonly hostState: HostState
 
+  /** Re-emit status now (the host pokes every agent when the owner's device
+   *  roster grows, so the fresh device's rows go live at once). */
+  poke(): void {
+    this.engine.poke()
+  }
+
+  /** The gate babysitter hands this agent its own red gate to fix. */
+  fixTask(text: string): void {
+    this.engine.enqueueSystemTask(text)
+  }
+
   constructor(
     readonly rec: AgentRecord,
     host: HostState,
@@ -69,10 +80,14 @@ export class AgentRuntime {
       private: config.private,
       caps: ['cc'],
       ownerPk: host.ownerPk, // the host's owner — agents never pin their own
+      ownerDevices: () => host.ownerDevicePks(), // fan every frame to the owner's devices too
       ...(rec.project ? { project: rec.project } : {}),
       ...(rec.branch ? { branch: rec.branch } : {}),
       onSignupGate,
       quiet: true,
+      // The owner's Agent-notifications switch, read at SEND time: results,
+      // questions and files still land (mailboxed), but never ask for a push.
+      wake: () => host.wakeOn(),
     })
     this.engine = new Engine(this.peer, runner, agentConfig, new AgentState(rec, host))
     this.peer.handlers = this.engine

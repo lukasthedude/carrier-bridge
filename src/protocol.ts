@@ -122,6 +122,24 @@ export function custodyPerCopyMax(mbb?: number): number {
   return Math.min(MAX_FILE_SIZE, Math.max(0, chunks) * CHUNK_SIZE)
 }
 
+/** Should this file's chunks take the CUSTODY lane even while a DIRECT channel
+ *  is up? The direct lane was the one path that left the relay holding nothing:
+ *  a receiver that died mid-stream (renderer gone, app frozen at a lock) while
+ *  the sender walked away left no third copy anywhere — the card said "Waiting
+ *  for {name}. Retries when they return", potentially forever (2026-08-23
+ *  field report: an 812KB photo). Small files — the everyday photo tier — now
+ *  always ride custody: the relay forwards live, so an attentive receiver
+ *  still sees them immediately, and holds every chunk until the durable
+ *  {t:'got'}, so the transfer survives EITHER side vanishing mid-flight.
+ *  Bounded twice: by the small tier (big files keep the direct lane for its
+ *  bandwidth — their recovery stays the pull plane), and by what the
+ *  advertised mailbox can actually hold (a tiny-cap relay keeps direct).
+ *  P2P-only mode never consults this — its chokepoint returns before any
+ *  relay fallback exists. */
+export function chunksPreferCustody(size: number, mbb?: number): boolean {
+  return size <= SMALL_FILE_CUSTODY_MAX && size <= custodyPerCopyMax(mbb)
+}
+
 /** Mid-stream abort bound: past this many plaintext bytes, a full stream to a
  *  peer that went offline would evict its own head out of the mailbox — stop
  *  and leave the remainder to the pull plane. Derived from the same cap the
@@ -180,8 +198,45 @@ export const MAX_AGENT_QUEUE = 20
 /** Most questions one `a-ask` batches (mirrors the SDK's AskUserQuestion cap). */
 export const MAX_AGENT_QUESTIONS = 4
 /** Most agents an `a-host` roster carries — live AND archived (the mirror now
- *  parks recently-archived desktop workspaces on the phone too). */
-export const MAX_HOST_AGENTS = 64
+ *  parks recently-archived desktop workspaces on the phone too).
+ *
+ *  Raised 64 → 128 for operators who keep a big fleet mirrored (`mirrorLive`);
+ *  the roster is ONE v1 frame, so `fitHostRoster` below — not this count — is
+ *  what actually keeps it sendable. A phone still on a pre-128 shell rejects a
+ *  roster over ITS cap and keeps the fleet it last accepted, so a Mac only
+ *  crosses 64 when its owner raises the window on purpose. */
+export const MAX_HOST_AGENTS = 128
+/** Byte budget for the `a-host` roster's serialized JSON. The bridge has no
+ *  ratchet — every frame it sends is v1, and a v1 frame over MAX_FRAME (65_536)
+ *  is DROPPED unread by the receiver, which for the roster means the phone's
+ *  fleet silently freezes. base64 costs 4/3, so ~49KB of JSON is the real
+ *  ceiling; this leaves headroom for the envelope and the projects list. */
+const HOST_ROSTER_BUDGET = 45_000
+/** Trim a roster to what fits one v1 frame: the longest PREFIX inside the byte
+ *  budget, capped at MAX_HOST_AGENTS. Order is the caller's cut order (live
+ *  before archived, most recent first — see announceRoster), because absence
+ *  from a roster is authoritative: the phone deletes what the host stops
+ *  naming, so an overflowing roster must drop the rows that matter least.
+ *
+ *  Counting alone is not enough — a 128-row roster of maxed-out names, projects
+ *  and branches serializes past 53KB, and every row past the budget would take
+ *  the WHOLE fleet down with it. */
+export function fitHostRoster<T extends { pk: string; name: string; state: string; project?: string; branch?: string }>(agents: T[]): T[] {
+  const capped = agents.slice(0, MAX_HOST_AGENTS)
+  let bytes = 0
+  for (let i = 0; i < capped.length; i++) {
+    // UTF-8 BYTES, not string length: a workspace named in emoji costs 4 bytes
+    // a character on the wire and 2 in `.length`, and the frame is sized in the
+    // former.
+    bytes += utf8Encode(JSON.stringify(capped[i])).length + 1 // + the comma
+    // Never trim to NOTHING: an empty roster is not "too big to send", it is
+    // "the host forgot every agent", and the phone deletes the chats to match.
+    // One row that somehow overruns the budget alone rides anyway — an
+    // oversized frame is dropped unread, which freezes the fleet instead.
+    if (bytes > HOST_ROSTER_BUDGET) return capped.slice(0, Math.max(1, i))
+  }
+  return capped
+}
 /** Most resumable sessions an `a-sessions` list carries. */
 export const MAX_HOST_SESSIONS = 60
 /** Most Conductor workspaces one `a-ws` reply carries — the most recently
@@ -451,7 +506,11 @@ export type Inner =
   // `orig` = Mr. Translate's pre-translation text+language (`text` is already
   // the translation). Optional + whitelisted on all four text kinds; edits
   // carry their own `orig` (or none — an untranslated edit CLEARS the stored one).
-  | { kind: 'msg'; id: string; ts: number; text: string; replyTo?: string; preview?: LinkPreview; face?: string; via?: string; ttl?: number; once?: true; orig?: MsgOrig }
+  // `tag` marks a message that is a specific ARTIFACT, not prose — today only
+  // 'plan' (an agent's plan, sent before its approval ask so the phone can
+  // render the plan card). Whitelisted; an old build's validator drops the
+  // field and shows the same words as a plain bubble.
+  | { kind: 'msg'; id: string; ts: number; text: string; replyTo?: string; preview?: LinkPreview; face?: string; via?: string; ttl?: number; once?: true; orig?: MsgOrig; tag?: 'plan' }
   | { kind: 'edit'; id: string; ts: number; text: string; via?: string; orig?: MsgOrig } // edit a prior msg's text (ts = edit time)
   | { kind: 'del'; id: string; via?: string } // tombstone a prior msg (both sides drop its content)
   | { kind: 'react'; id: string; emoji: string; via?: string } // my reaction on any msg (mine or theirs); '' = remove
@@ -687,7 +746,11 @@ export type Inner =
   // (a fresh worktree). Additive: an old host ignores `ws` and spawns fresh —
   // which is why the phone only offers the door when the host's roster named
   // a workspace count (see a-host).
-  | { kind: 'a-spawn'; ts: number; project: string; branch?: string; attach?: string; ws?: string }
+  // `mode`/`progress` seed the new agent's settings at birth (the same loose
+  // strings a-ctl moves later): picked on the phone's setup sheet, so an agent
+  // starts as "full access, just the result" without a follow-up control frame
+  // racing its first task. Absent = the Mac's config defaults, as ever.
+  | { kind: 'a-spawn'; ts: number; project: string; branch?: string; attach?: string; ws?: string; mode?: string; progress?: string }
   // `a-ws-req` (owner→HOST) → `a-ws` (host→owner): BROWSE the desktop's
   // Conductor workspaces for a project — the sidebar, on demand — so a Mac
   // with hundreds of workspaces need not mirror every one as an agent (the
@@ -780,8 +843,19 @@ export type Inner =
   // lands. ORDER AND REMOVAL ARE NOT HERE — they're the phone's own view state
   // (see ciboard.ts): a board arranged on one phone is not a fact about the Mac.
   | { kind: 'a-ci-req'; ts: number }
-  | { kind: 'a-ci-ctl'; ts: number; op: 'cancel' | 'rerun' | 'notify'; key?: string; on?: boolean }
-  | { kind: 'a-ci'; ts: number; runs: CiRun[]; stats?: CiStats; runners?: CiRunner[]; notify?: boolean; error?: string }
+  | { kind: 'a-ci-ctl'; ts: number; op: 'cancel' | 'rerun' | 'notify' | 'auto'; key?: string; on?: boolean }
+  // `a-prefs` (owner→HOST): how this owner wants to be woken, persisted on the
+  // Mac and applied to every agent it runs, present and future. `wake` false =
+  // the Settings "Agent notifications" switch is off: results, questions and
+  // delivered files still land (mailboxed like anything else) but ride WITHOUT
+  // the push flag, so no banner ever leaves the relay — the phone-side SW mute
+  // can only ever soften a wake to a silent banner (Apple revokes a push that
+  // shows nothing), and the only true off switch is the sender not asking for
+  // a wake at all. Re-asserted by the phone when it sees a host's roster, so a
+  // Mac paired later (or one that lost its state) converges without a toggle.
+  | { kind: 'a-prefs'; ts: number; wake: boolean }
+  // `auto` mirrors the Mac's gate-babysitter switch (keep a red gate retrying)
+  | { kind: 'a-ci'; ts: number; runs: CiRun[]; stats?: CiStats; runners?: CiRunner[]; notify?: boolean; auto?: boolean; error?: string }
   // --- multidevice (dark until the md fleet flip; see devices.ts) ---------------
   // One account = the identity key (the primary device's key, unchanged) plus
   // linked devices, each its own keypair/relay account. The roster below is the
@@ -1373,7 +1447,8 @@ function validateInner(raw: unknown): Inner | null {
       const face = validFace(o['face'])
       const via = isPk(o['via']) ? o['via'] : undefined // whitelist; junk is dropped
       const orig = validOrig(o['orig'])
-      return { kind: 'msg', id: o['id'], ts: o['ts'], text: o['text'], ...(replyTo ? { replyTo } : {}), ...(preview ? { preview } : {}), ...(face ? { face } : {}), ...(via ? { via } : {}), ...(orig ? { orig } : {}), ...validDisFields(o) }
+      const tag = o['tag'] === 'plan' ? ('plan' as const) : undefined // whitelist; junk is dropped
+      return { kind: 'msg', id: o['id'], ts: o['ts'], text: o['text'], ...(replyTo ? { replyTo } : {}), ...(preview ? { preview } : {}), ...(face ? { face } : {}), ...(via ? { via } : {}), ...(orig ? { orig } : {}), ...(tag ? { tag } : {}), ...validDisFields(o) }
     }
     case 'edit': {
       if (!isId(o['id']) || !isTs(o['ts'])) throw new ProtocolError('bad edit')
@@ -1897,7 +1972,9 @@ function validateInner(raw: unknown): Inner | null {
       const branch = isText(o['branch'], 120) ? o['branch'] : undefined
       const attach = isText(o['attach'], 64) ? o['attach'] : undefined
       const ws = isText(o['ws'], 64) ? o['ws'] : undefined
-      return { kind: 'a-spawn', ts: o['ts'], project: o['project'], ...(branch ? { branch } : {}), ...(attach ? { attach } : {}), ...(ws ? { ws } : {}) }
+      const mode = isLoose16(o['mode']) ? o['mode'] : undefined
+      const progress = isLoose16(o['progress']) ? o['progress'] : undefined
+      return { kind: 'a-spawn', ts: o['ts'], project: o['project'], ...(branch ? { branch } : {}), ...(attach ? { attach } : {}), ...(ws ? { ws } : {}), ...(mode ? { mode } : {}), ...(progress ? { progress } : {}) }
     }
     case 'a-ws-req': {
       if (!isTs(o['ts']) || !isText(o['project'], 64)) throw new ProtocolError('bad a-ws-req')
@@ -2055,14 +2132,19 @@ function validateInner(raw: unknown): Inner | null {
       if (!isTs(o['ts'])) throw new ProtocolError('bad a-ci-req')
       return { kind: 'a-ci-req', ts: o['ts'] }
     }
+    case 'a-prefs': {
+      if (!isTs(o['ts'])) throw new ProtocolError('bad a-prefs')
+      if (typeof o['wake'] !== 'boolean') throw new ProtocolError('bad a-prefs wake')
+      return { kind: 'a-prefs', ts: o['ts'], wake: o['wake'] }
+    }
     case 'a-ci-ctl': {
       if (!isTs(o['ts'])) throw new ProtocolError('bad a-ci-ctl')
       const op = o['op']
-      if (op !== 'cancel' && op !== 'rerun' && op !== 'notify') throw new ProtocolError('bad a-ci-ctl op')
+      if (op !== 'cancel' && op !== 'rerun' && op !== 'notify' && op !== 'auto') throw new ProtocolError('bad a-ci-ctl op')
       const key = isText(o['key'], 200) ? o['key'] : undefined
       if ((op === 'cancel' || op === 'rerun') && !key) throw new ProtocolError('bad a-ci-ctl key')
       const on = typeof o['on'] === 'boolean' ? o['on'] : undefined
-      if (op === 'notify' && on === undefined) throw new ProtocolError('bad a-ci-ctl on')
+      if ((op === 'notify' || op === 'auto') && on === undefined) throw new ProtocolError('bad a-ci-ctl on')
       return { kind: 'a-ci-ctl', ts: o['ts'], op, ...(key ? { key } : {}), ...(on !== undefined ? { on } : {}) }
     }
     case 'a-ci': {
@@ -2152,7 +2234,8 @@ function validateInner(raw: unknown): Inner | null {
         : undefined
       const error = isText(o['error'], 200) ? o['error'] : undefined
       const notify = typeof o['notify'] === 'boolean' ? o['notify'] : undefined
-      return { kind: 'a-ci', ts: o['ts'], runs, ...(stats ? { stats } : {}), ...(runners?.length ? { runners } : {}), ...(notify !== undefined ? { notify } : {}), ...(error ? { error } : {}) }
+      const auto = typeof o['auto'] === 'boolean' ? o['auto'] : undefined
+      return { kind: 'a-ci', ts: o['ts'], runs, ...(stats ? { stats } : {}), ...(runners?.length ? { runners } : {}), ...(notify !== undefined ? { notify } : {}), ...(auto !== undefined ? { auto } : {}), ...(error ? { error } : {}) }
     }
     case 'a-usage': {
       if (!isTs(o['ts'])) throw new ProtocolError('bad a-usage')
