@@ -84,12 +84,15 @@ const DEFAULTS: BridgeConfig = {
   name: 'My Mac',
   projects: {},
   defaultProject: '',
-  // Opus 5 leads: it is the current flagship for coding and agentic work, and
-  // it superseded Opus 4.8 at the same price. Fable 5 stays for the hardest
-  // long-horizon work (it costs more), Sonnet 5 for the cheap fast lane.
-  model: 'claude-opus-5',
-  models: ['claude-opus-5', 'claude-fable-5', 'claude-sonnet-5'],
-  // (retired ids are pruned from a STORED config on load — see RETIRED_MODEL.)
+  // Opus 5.5 leads: the current Opus for coding and agentic work, and it
+  // superseded Opus 5 at a LOWER price. Opus 5 stays offered for now — a new
+  // Opus behaves differently for a while, and which one to run is the user's
+  // call, not a prune's. Fable 5 stays for the hardest long-horizon work (it
+  // costs more), Sonnet 5 for the cheap fast lane.
+  model: 'claude-opus-5-5',
+  models: ['claude-opus-5-5', 'claude-opus-5', 'claude-fable-5', 'claude-sonnet-5'],
+  // (a STORED config is reconciled on load — retired ids pruned, a new Opus put
+  // in ahead of the one it succeeds; see RETIRED_MODEL / SUCCESSOR_MODEL.)
   permissionMode: 'default',
   progress: 'all',
   maxQueue: 20,
@@ -128,6 +131,26 @@ export function mirrorWindows(cfg: Pick<BridgeConfig, 'mirrorLive' | 'mirrorArch
  *  Opus 4.8: superseded by Opus 5 at the same price. */
 const RETIRED_MODEL = (id: string): boolean => id.startsWith('claude-opus-4-8')
 
+/** Models a STORED config gets put in ahead of the model they succeed.
+ *
+ *  The mirror image of RETIRED_MODEL, for the same reason: a stored `models`
+ *  replaces the default list wholesale, so adding a new Opus to DEFAULTS reaches
+ *  nobody who has already run the bridge — every existing picker would keep
+ *  offering the old flagship and never the new one. Keyed on the PREDECESSOR so
+ *  a picker curated without the Opus line stays curated: only a list that offers
+ *  Opus 5 (exact or dated) gains Opus 5.5, placed just ahead of it. A list that
+ *  already names the successor is left alone, and the current `model` is never
+ *  moved — that is the user's choice, and engine.ts keeps it selectable even
+ *  when unlisted.
+ *
+ *  Opus 5.5: succeeds Opus 5 at a lower price ($4/$20 vs $5/$25 per MTok). */
+const SUCCESSOR_MODEL: ReadonlyArray<{ of: string; id: string }> = [{ of: 'claude-opus-5', id: 'claude-opus-5-5' }]
+
+/** `id` names `base`: exactly, or as a dated snapshot of it
+ *  (`claude-opus-5-20260401`). NOT a prefix test — `claude-opus-5-5` starts
+ *  with `claude-opus-5` and is the model that succeeds it, not a snapshot. */
+const namesModel = (id: string, base: string): boolean => id === base || (id.startsWith(base + '-') && /^\d{8}$/.test(id.slice(base.length + 1)))
+
 /** The bridge state dir (created 0700). Holds identity, config, host.json. */
 export function bridgeDir(): string {
   const dir = process.env['CARRIER_BRIDGE_DIR'] || join(homedir(), '.carrier-bridge')
@@ -164,6 +187,13 @@ export function loadConfig(dir: string): BridgeConfig {
   // still leaves the picker something to show rather than nothing.
   const live = cfg.models.filter((m) => !RETIRED_MODEL(m))
   cfg.models = live.length ? live : [...DEFAULTS.models]
+  // …then put each successor in ahead of the model it succeeds, where the
+  // stored list offers the predecessor but predates the successor.
+  for (const { of, id } of SUCCESSOR_MODEL) {
+    if (cfg.models.some((m) => namesModel(m, id))) continue
+    const at = cfg.models.findIndex((m) => namesModel(m, of))
+    if (at >= 0) cfg.models.splice(at, 0, id)
+  }
   // …and never leave the CURRENT model retired: engine.ts re-adds an unlisted
   // current model to the status frame, which would put it straight back in the
   // picker the prune just took it out of.

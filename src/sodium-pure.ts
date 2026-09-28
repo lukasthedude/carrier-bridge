@@ -251,6 +251,13 @@ export const pureSodium = {
   crypto_box_easy(m: Uint8Array, nonce: Uint8Array, theirPk: Uint8Array, mySk: Uint8Array): Uint8Array {
     return xsalsa20poly1305(boxSharedKey(theirPk, mySk), nonce).encrypt(m)
   },
+  // The NaCl subkey by itself, so a hot loop (a file fan seals hundreds of
+  // frames to ONE recipient) pays the X25519 once: crypto_box_easy under this
+  // key IS crypto_secretbox_easy — byte-identical, pinned by the cross-engine
+  // suite.
+  crypto_box_beforenm(theirPk: Uint8Array, mySk: Uint8Array): Uint8Array {
+    return boxSharedKey(theirPk, mySk)
+  },
   crypto_box_open_easy(c: Uint8Array, nonce: Uint8Array, theirPk: Uint8Array, mySk: Uint8Array): Uint8Array {
     return xsalsa20poly1305(boxSharedKey(theirPk, mySk), nonce).decrypt(c)
   },

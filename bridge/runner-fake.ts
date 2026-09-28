@@ -90,6 +90,13 @@ export class FakeRunner implements ClaudeRunner {
       }
       return fin(true, `slept ${ms}`)
     }
+    if (verb === 'bg') {
+      // Background work OUTLIVES the turn — that is the whole state under test:
+      // the run finishes, and the count is still true afterwards. `bg 0` is how
+      // a test says the watch landed.
+      ctx.onBackground?.(Math.max(0, Number(rest) || 0))
+      return fin(true, `background: ${rest.trim() || '0'}`)
+    }
     if (verb === 'tools') {
       const [names, result] = rest.split('|')
       const tools: { name: string; line: string; state: 'run' | 'ok' | 'err' }[] = []

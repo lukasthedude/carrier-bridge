@@ -1,4 +1,5 @@
-import { NONCE_BYTES, PK_BYTES, fromB64u, open, openSym, seal, sealSym, toB64u, utf8Decode, utf8Encode } from './crypto'
+import { NONCE_BYTES, PK_BYTES, fromB64u, open, openSym, seal, sealPre, sealSym, toB64u, utf8Decode, utf8Encode } from './crypto'
+import { CLEAR_TAGS_MAX, isClearKey, isClearTag } from './cleartag'
 
 export class ProtocolError extends Error {}
 
@@ -43,6 +44,18 @@ export const MAX_PREVIEW_IMG = 32_000
  *  frame inside the largest DR pad bucket (45,056). Over budget: shed the
  *  image, then the whole preview. Receivers only enforce the per-field caps. */
 export const MAX_PREVIEW_FRAME_BYTES = 45_000
+/** The same ceiling for a frame that takes the CARRIER lane. Far lower, and not
+ *  for politeness: the lane fragments every frame, and only the 16384 ratchet
+ *  bucket seals under corfrag's FRAG_MAX_SEALED. An inner sized for the relay's
+ *  budget pads to 45056, seals past what any shard can hold, and the message is
+ *  never placed at all — it WAITS, for ever, re-driving every beat. That is the
+ *  bug HIST_FILL_BYTES_COR (net.ts) already exists to avoid, and this is the
+ *  same number for the same reason. */
+export const MAX_PREVIEW_FRAME_BYTES_COR = 12_000
+/** Thumbnail chars for a carried card. Sized so a card still fits beside a
+ *  typical message inside the budget above; a long message sheds the picture
+ *  (fitCards) and lands as a text-only card rather than not at all. */
+export const MAX_PREVIEW_IMG_COR = 6_000
 /** The face on a shared contact card (`msg`/`gmsg` `face`): a small square JPEG
  *  data URL of the person whose code the text carries, downscaled by the sender
  *  so the recipient sees a picture instead of a blank circle for someone they
@@ -171,6 +184,21 @@ export const MAX_AVATAR_BYTES = 3_000_000
  *  v2-only, like hi-avatar). A doc past this simply stays local: the editor
  *  keeps working, the mirror just skips a note that couldn't fit a frame. */
 export const NOTE_DOC_MAX = 80_000
+/** A doc past one frame rides as `dev-sync op:'note-part'` slices (i of n, same
+ *  id + updatedAt, joined on arrival). The per-slice budget is in bytes of the
+ *  slice AS IT TRAVELS — UTF-8, JSON-escaped, then base64 — because the doc's
+ *  block JSON is a quarter quotes and its text may be umlauts and emoji: the
+ *  sealed v2 frame of an 80,000-CHARACTER doc can pass MAX_FRAME_V2 and be
+ *  dropped unread. 60,000 bytes seals to ~80 KB with the envelope: room to
+ *  spare under 131,072. The cap on slices bounds what a receiver assembles in
+ *  memory (~1 MB of doc) and what an offline sibling's mailbox holds per note. */
+export const NOTE_PART_BYTES = 60_000
+export const NOTE_PARTS_MAX = 16
+/** Most notes one `dev-sync op:'note-digest'` lists (id + stamp, ~70 bytes each,
+ *  so the widest digest is a fraction of a v2 frame). A note is one pad per
+ *  contact/group plus the self note, so this is far above any real roster; a
+ *  sender past it lists its newest and the tail waits for a later edge. */
+export const NOTE_DIGEST_MAX = 500
 /** Small groups only (v1): fan-out cost is O(N) per message. */
 export const MAX_GROUP_MEMBERS = 10
 /** Most subscribers a channel accepts (v1). Bounds the owner's per-post fan;
@@ -221,6 +249,25 @@ const HOST_ROSTER_BUDGET = 45_000
  *  Counting alone is not enough — a 128-row roster of maxed-out names, projects
  *  and branches serializes past 53KB, and every row past the budget would take
  *  the WHOLE fleet down with it. */
+/** The largest a hello's serialized inner may grow before the outer v1 frame
+ *  risks MAX_FRAME. A stored 46k-char avatar (from a build before the cap
+ *  dropped to 44k) plus the ~1.6k `pqk` plus full rdv/door lists can cross it,
+ *  which would make the WHOLE hello undecodable — silently losing the name, the
+ *  pqk and the routing. */
+const HELLO_FIT_BUDGET = 47_500
+
+/** Shed the avatar from a hello that would otherwise overflow the frame. The
+ *  avatar is the one heavy, sheddable field: receivers keep their last-known
+ *  avatar on absence (a hello never CLEARS it), so dropping it here preserves
+ *  the load-bearing fields — name, pqk, relay/rdv — while a photo the peer
+ *  already has simply doesn't re-ride this one hello. */
+export function fitHello(inner: Extract<Inner, { kind: 'hello' }>): Extract<Inner, { kind: 'hello' }> {
+  if (utf8Encode(JSON.stringify(inner)).length <= HELLO_FIT_BUDGET) return inner
+  if (inner.avatar === undefined) return inner // nothing left to shed — it rides anyway
+  const { avatar: _shed, ...rest } = inner
+  return rest
+}
+
 export function fitHostRoster<T extends { pk: string; name: string; state: string; project?: string; branch?: string }>(agents: T[]): T[] {
   const capped = agents.slice(0, MAX_HOST_AGENTS)
   let bytes = 0
@@ -286,6 +333,22 @@ const MAX_FRAME_V2 = 131_072
 const MAX_MSG_NUM = 0xffff_ffff // u32 ceiling for a DR message/previous-chain number
 const FID_BYTES = 16
 const GID_BYTES = 16 // a group id is 16 random bytes (22 b64u chars) — never collides with a 32-byte pk
+// ML-KEM-768 (FIPS-203) fixed sizes. Hardcoded here (not imported from pq.ts) so
+// the core wire module never pulls the post-quantum lib into its bundle; the
+// standard fixes these, and test/protocol.test.ts pins them to pq.ts's consts.
+const PQ_EK_BYTES = 1184 // hello.pqk (encapsulation key)
+const PQ_CT_BYTES = 1088 // dr-init.kct (ciphertext)
+
+/** True iff `x` is a b64u string decoding to exactly `n` bytes. Never throws
+ *  (a malformed string is just `false`), so callers choose drop-field vs throw. */
+function isB64uBytes(x: unknown, n: number): boolean {
+  if (typeof x !== 'string') return false
+  try {
+    return fromB64u(x).length === n
+  } catch {
+    return false
+  }
+}
 const SID_BYTES = 16 // a Double Ratchet session id (see ratchet.ts)
 const BIN_HEADER = FID_BYTES + 4 + NONCE_BYTES
 
@@ -318,6 +381,29 @@ export interface StatusLine {
   mute?: true
 }
 
+/** One control act a member re-offers the group (`ghist`): the current state of
+ *  a message THAT MEMBER authored, so a group converges even when the live act
+ *  was placed with a carrier and never landed. Exactly one shape applies per
+ *  entry, checked in this order on receipt: `del` (tombstone — outranks the
+ *  rest, since a deleted message has no text or reactions worth repairing),
+ *  then `text`+`edited` (an edit, LWW against the row's own editedAt), then
+ *  `react` (the author's own reaction, '' meaning removed). Nothing here can
+ *  create a row: an id the receiver does not hold is skipped, never minted.
+ *  Bounded per frame by MAX_GROUP_ACTS. */
+export interface GroupAct {
+  id: string
+  del?: true
+  text?: string
+  edited?: number
+  orig?: MsgOrig
+  react?: string
+}
+
+/** Most control acts one `ghist` frame carries. Sized like the other group
+ *  bounds: a frame stays well inside the v1 cap, and a member with more than
+ *  this many repairable acts in the window is re-offered across ticks. */
+export const MAX_GROUP_ACTS = 64
+
 /** One conversation's slice of a `dev-sync op:'hist'` digest: the message ids
  *  this device holds inside the history window, so a sibling can request the
  *  ones it lacks. `del` = the subset tombstoned here (the sibling deletes its
@@ -329,6 +415,22 @@ export interface HistConvoDigest {
   ids: string[]
   del?: string[]
   upto?: number
+  /** ACT fingerprints (additive, v1.694): `<id>:<fp>` for the rows in `ids`
+   *  that carry a reaction or an edit here (cormode.ts rowActFp over the
+   *  reaction map + editedAt). A sibling that holds the row with a DIFFERENT
+   *  fingerprint requests it like a missing one, and the fill merges what it
+   *  lacks — before this, the digest named ids only, so a reaction that reached
+   *  one device never converged on a sibling that already held the message.
+   *  Old builds drop the field and repair ids alone, as before. */
+  rx?: string[]
+}
+
+/** One line of a `dev-sync op:'note-digest'`: a note's subject (contact pk, gid,
+ *  or the account identity pk) and the `updatedAt` the sender holds for it.
+ *  `0` = "no row here" — the asking side's way of naming a note it never got. */
+export interface NoteDigestEntry {
+  id: string
+  at: number
 }
 
 /** One message row riding a `dev-sync op:'hist-fill'` — the snapshot a sibling
@@ -354,6 +456,7 @@ export interface HistRow {
   voice?: true
   dur?: number
   peaks?: string
+  sticker?: true
   fk?: string
   deferred?: true
   /** Mr. Translate: the pre-translation text+language (`text` is the translation) */
@@ -484,7 +587,19 @@ export type Inner =
   // `rdv` (multi-rendezvous): the fallback switchboards this contact keeps a
   // listener on, so delivery survives their home relay dying. Full-snapshot
   // like `relay` (absence clears); E2E only — no relay ever learns the list.
-  | { kind: 'hello'; name: string; pk: string; at?: number; avatar?: string; caps?: string[]; gid?: string; status?: StatusLine; zen?: true; relay?: string; relayInvite?: string; rdv?: string[]; rdvh?: ('o' | 'f')[]; rdvs?: string[]; bio?: string; link?: string; admitTok?: string }
+  // `knk` = "I opted into COR notifications: after placing carrier copies, nudge
+  // my phone through my relay (the contentless onion knock)". A FIELD, not a cap
+  // — the caps array sits at its 16-entry receiver cap and truncates the tail.
+  // Full-snapshot semantics like `zen`: absent = off or an old build, and senders
+  // then never emit a knock, so the relay never even sees the timing signal.
+  // `fb` = "the `zen` beside me is Feierabend, not Zen Mode" — a FLAVOUR flag on
+  // an already-sent field, so it only ever changes the PICTURE on the pill (the
+  // sunset instead of the sky) and its copy. Meaningless without `zen`, which is
+  // what old builds see: they drop it and show the ordinary zen pill, exactly as
+  // before. Full-snapshot like `zen` — the hello that ends Feierabend carries
+  // neither. `pqk` = the post-quantum ML-KEM encapsulation key (field-presence IS
+  // the capability; caps is at its 16-slot ceiling).
+  | { kind: 'hello'; name: string; pk: string; at?: number; avatar?: string; caps?: string[]; gid?: string; status?: StatusLine; zen?: true; fb?: true; knk?: true; relay?: string; relayInvite?: string; rdv?: string[]; rdvh?: ('o' | 'f')[]; rdvs?: string[]; bio?: string; link?: string; admitTok?: string; pqk?: string }
   // `replyTo` = the id of the message this one quotes. Optional + whitelisted,
   // so an old build simply drops it and shows a plain message. `preview` is
   // the sender-generated link card (same forward-compat story). `via` = the
@@ -510,26 +625,53 @@ export type Inner =
   // 'plan' (an agent's plan, sent before its approval ask so the phone can
   // render the plan card). Whitelisted; an old build's validator drops the
   // field and shows the same words as a plain bubble.
-  | { kind: 'msg'; id: string; ts: number; text: string; replyTo?: string; preview?: LinkPreview; face?: string; via?: string; ttl?: number; once?: true; orig?: MsgOrig; tag?: 'plan' }
-  | { kind: 'edit'; id: string; ts: number; text: string; via?: string; orig?: MsgOrig } // edit a prior msg's text (ts = edit time)
-  | { kind: 'del'; id: string; via?: string } // tombstone a prior msg (both sides drop its content)
-  | { kind: 'react'; id: string; emoji: string; via?: string } // my reaction on any msg (mine or theirs); '' = remove
+  // `ptn` = the sender's next per-message pickup-tag counter for this axis (a
+  // COR heal hint: the receiver re-anchors its listen window when the gap is
+  // hopeless — see cormode.ts ptagHintFold). Rides msg/ack/read because those
+  // are the frames a live pair keeps exchanging; an old build's validator
+  // drops the field and behaves exactly as today.
+  // `lane` = the CONVERSATION this content belongs to, STATED on the frame:
+  // 'cor' for the carrier-lane chat (cor:<pk>), absent for the ordinary one —
+  // the field chat-del has always carried, now on every content kind that
+  // files by conversation (msg/edit/del/nopv/react/dis/once-open/once-again/
+  // file-meta). Before it, the receiver could only read the lane off the
+  // TRANSPORT (a carrier wrapper = cor, anything else = ordinary), which is why
+  // a cor: chat's frames were pinned off the direct WebRTC channel: a frame
+  // that took the fast road landed in the wrong chat. With the lane on the
+  // frame the road no longer decides where content files, so an open direct
+  // channel carries a COR chat too. A cor: sender stamps it on every frame;
+  // the direct road is taken only toward a peer advertising 'cln' (files by
+  // lane), and an old build's validator drops the field and keeps reading the
+  // transport — on the carrier lane still the right answer. An UNKNOWN lane
+  // drops the whole frame (the chat-del valve): filing it into the ordinary
+  // chat would be the exact leak the field exists to close.
+  | { kind: 'msg'; id: string; ts: number; text: string; replyTo?: string; preview?: LinkPreview; face?: string; via?: string; ttl?: number; once?: true; orig?: MsgOrig; tag?: 'plan'; ptn?: number; ptc?: number; lane?: 'cor' }
+  | { kind: 'edit'; id: string; ts: number; text: string; via?: string; orig?: MsgOrig; lane?: 'cor' } // edit a prior msg's text (ts = edit time)
+  | { kind: 'del'; id: string; ts?: number; via?: string; lane?: 'cor' } // tombstone a prior msg (both sides drop its content). `ts` (2026-09-22) = the deleted message's own send stamp, so a receiver that never got the message (the sender retracted it from custody) can seat the tombstone where the message would have sat instead of ever showing the words; old receivers ignore it
+  // Drop a prior msg's link card, keeping its words — the sender's "I didn't
+  // want that picture" undo. Its own kind rather than a field on `edit`
+  // because nobody edited anything: an edit stamps "edited" under the bubble,
+  // and a card the sender took back is not a changed message. An old build
+  // drops the whole frame (unknown kind) and keeps its card; nothing breaks,
+  // the two sides just disagree about one thumbnail.
+  | { kind: 'nopv'; id: string; lane?: 'cor' }
+  | { kind: 'react'; id: string; emoji: string; ts?: number; via?: string; lane?: 'cor' } // my reaction on any msg (mine or theirs); '' = remove. ts = when the tap happened (optional: old builds don't send it)
   // "My messages to you now disappear after `ttl` seconds" (0 = I turned it
   // off) — the sender-scoped disappearing-messages announce. Informational,
   // never authoritative: the receiver stores it for display and inserts the
   // status row, but it changes nothing about the receiver's OWN sending.
   // Latest-wins by `ts` on apply AND in relay custody (one mailbox slot), so a
   // toggle flurry collapses to the final state. Additive: old builds drop it.
-  | { kind: 'dis'; ttl: number; ts: number; via?: string }
+  | { kind: 'dis'; ttl: number; ts: number; via?: string; lane?: 'cor' }
   // Recipient → sender: "I opened your view-once message `id` — destroy your
   // copy." Same reliability class as `del`: one durable mailbox deposit, no
   // app-level ack, never a push. Additive: old builds drop it.
-  | { kind: 'once-open'; id: string; via?: string }
+  | { kind: 'once-open'; id: string; via?: string; lane?: 'cor' }
   // Recipient → sender: "may I see view-once `id` one more time?" A REQUEST,
   // never a command: the sender's app answers only through a deliberate Allow,
   // which re-sends the content as a fresh view-once message (a whole new
   // one-view cycle) — or through silence. Durable + silent like once-open.
-  | { kind: 'once-again'; id: string; via?: string }
+  | { kind: 'once-again'; id: string; via?: string; lane?: 'cor' }
   // "Delete this whole conversation on your device too" — the chat-wide sibling
   // of `del`, sent when the deleter ticks "Also delete for {name}". It carries
   // no ids: it means every message of one conversation, and `lane` says WHICH —
@@ -560,9 +702,9 @@ export type Inner =
   // falls back to the local PIN, so no cap is needed.
   | { kind: 'guard-req'; id: string; ts: number; what: 'contact' | 'link' | 'reveal'; label: string }
   | { kind: 'guard-resp'; id: string; ts: number; ok: boolean }
-  | { kind: 'ack'; ids: string[]; at?: number } // `at` = when their device took delivery (ms); bumps their last-seen
-  | { kind: 'read'; ids: string[]; at?: number } // `at` = when they read it (ms); bumps their last-seen
-  | { kind: 'typing'; on: boolean }
+  | { kind: 'ack'; ids: string[]; at?: number; ptn?: number } // `at` = when their device took delivery (ms); bumps their last-seen. `ptn`: see the msg kind
+  | { kind: 'read'; ids: string[]; at?: number; ptn?: number } // `at` = when they read it (ms); bumps their last-seen. `ptn`: see the msg kind
+  | { kind: 'typing'; on: boolean; lane?: 'cor' } // `lane`: the COR chat's own dots — only ever sent over the direct channel
   // `fk` = a random 32-byte per-file key root: when present, this fid's chunks
   // are sealed under crypto_secretbox with deriveFileKey(fk, recipientPk)
   // instead of the static box, giving file bodies the meta's forward secrecy.
@@ -576,7 +718,10 @@ export type Inner =
   // so the bubble renders without decoding audio. Optional + whitelisted — an
   // old build just shows the same file as a playable audio attachment.
   // `ttl`/`once` = disappearing / view-once, exactly as on `msg`.
-  | { kind: 'file-meta'; id: string; ts: number; fid: string; name: string; mime: string; size: number; chunks: number; via?: string; fk?: string; album?: string; voice?: true; dur?: number; peaks?: string; ttl?: number; once?: true }
+  // `sticker` marks a sticker send (small transparent WebP/PNG): the receiver
+  // renders it borderless at sticker size instead of as a framed photo.
+  // Optional + whitelisted — an old build strips it and shows a normal image.
+  | { kind: 'file-meta'; id: string; ts: number; fid: string; name: string; mime: string; size: number; chunks: number; via?: string; fk?: string; album?: string; voice?: true; dur?: number; peaks?: string; sticker?: true; ttl?: number; once?: true; ptc?: number; lane?: 'cor' }
   | { kind: 'file-done'; fid: string }
   | { kind: 'file-req'; fid: string; need: [number, number][]; mid?: string; gid?: string }
   | { kind: 'file-gone'; fid: string }
@@ -585,6 +730,11 @@ export type Inner =
   // Silent tombstone: the sender deleted their account. Mailboxed so an offline
   // contact still gets it; never pushed (it must not feel like a new message).
   | { kind: 'gone' }
+  // COR-native presence: "I was here at `at`" — the carrier lane's own last-seen
+  // stamp, sealed per contact and carried by volunteers only (never mailboxed
+  // at a relay, never pushed). A cor: chat's "last seen" comes from this and
+  // from content frames' own stamps; an old build drops the kind unread.
+  | { kind: 'seen'; at: number }
   // --- Zen Mode "wave me when you're back" (opt-in, one-shot) ------------------
   // A watcher arms `op:'arm'` on a contact who is in Zen; that contact silently
   // records it and, on leaving Zen, sends `op:'back'` — the ONLY variant flagged
@@ -609,14 +759,17 @@ export type Inner =
   // instead (binary chunk frames, same repair/backpressure as a file), with no
   // message row and no ack — the contact-facing twin of `dev-snap-meta`. Gated on
   // the `hires2` cap so an old build still gets the single `hi-avatar` frame.
-  | { kind: 'hi-avatar-meta'; fid: string; size: number; chunks: number }
+  // `face` rides only between MY OWN devices: the tag (ownphoto.ts faceTag) of the
+  // avatar this photo belongs to, so the sibling keeps it only if that is still
+  // the face it wears. Absent toward contacts, and ignored by builds before it.
+  | { kind: 'hi-avatar-meta'; fid: string; size: number; chunks: number; face?: string }
   // --- Double Ratchet handshake (forward secrecy) -----------------------------
   // These three ride the ordinary v1 crypto_box channel (so they bootstrap a
   // session and are readable by any DR-capable build); actual messages then
   // move to the v2 envelope. `sid` = 16-byte session id; `eph`/`rpk` = 32-byte
   // X25519 pubs. Additive — a build without DR drops them as unknown kinds.
-  | { kind: 'dr-init'; sid: string; eph: string; rpk: string }
-  | { kind: 'dr-ack'; sid: string }
+  | { kind: 'dr-init'; sid: string; eph: string; rpk: string; kct?: string }
+  | { kind: 'dr-ack'; sid: string; pq?: 1; kc?: string }
   | { kind: 'dr-reset'; sid: string }
   // --- group chat (client-side fan-out) ---------------------------------------
   // Every group frame is an ordinary pairwise-sealed message that carries the
@@ -626,16 +779,30 @@ export type Inner =
   | { kind: 'gmsg'; gid: string; sender: string; id: string; ts: number; text: string; replyTo?: string; preview?: LinkPreview; face?: string; mentions?: string[]; orig?: MsgOrig }
   | { kind: 'gedit'; gid: string; sender: string; id: string; ts: number; text: string; orig?: MsgOrig }
   | { kind: 'gdel'; gid: string; sender: string; id: string }
-  | { kind: 'greact'; gid: string; sender: string; id: string; emoji: string } // '' = remove
+  | { kind: 'gnopv'; gid: string; sender: string; id: string } // the group twin of `nopv`
+  | { kind: 'greact'; gid: string; sender: string; id: string; emoji: string; ts?: number } // '' = remove; ts as on `react`
   // `fk` = the per-file key root, exactly as on file-meta (each member gets a
   // pairwise meta, so a mixed group can mix fk and box members per fid).
-  // `voice`/`dur`/`peaks` = voice memo, exactly as on file-meta.
-  | { kind: 'gfile-meta'; gid: string; sender: string; id: string; ts: number; fid: string; name: string; mime: string; size: number; chunks: number; fk?: string; album?: string; voice?: true; dur?: number; peaks?: string }
+  // `voice`/`dur`/`peaks` = voice memo, `sticker` = sticker, exactly as on file-meta.
+  | { kind: 'gfile-meta'; gid: string; sender: string; id: string; ts: number; fid: string; name: string; mime: string; size: number; chunks: number; fk?: string; album?: string; voice?: true; dur?: number; peaks?: string; sticker?: true }
+  // The control-act REPAIR between members (C4). A reaction, edit or
+  // delete-for-everyone is retried only until it is PLACED, never until it is
+  // delivered — no ack, no ledger — so one that is placed and never lands is
+  // lost for that member, permanently and silently: the sender's own copy
+  // updates, the member keeps seeing the message, and neither side is told the
+  // group now disagrees. This re-offers a member the acts I authored, so the
+  // group converges on its own. Deliberately NOT a backfill: `acts` can only
+  // MODIFY rows the receiver already holds, never mint one, so a member can
+  // neither inject history nor resurrect what someone tombstoned. `sender` is
+  // trusted exactly as on every other group frame (groupSenderOf), and the
+  // receiver additionally refuses any act whose row it did not receive FROM
+  // this member — a member may repair only its own rows.
+  | { kind: 'ghist'; gid: string; sender: string; acts: GroupAct[] }
   | { kind: 'gack'; gid: string; ids: string[]; at?: number } // `at` = delivery moment (ms); bumps the member's last-seen
   | { kind: 'gread'; gid: string; ids: string[]; at?: number } // `at` = read moment (ms); bumps the member's last-seen
   | { kind: 'gtyping'; gid: string; on: boolean }
   // Authoritative roster snapshot from the admin; higher epoch wins.
-  | { kind: 'ginvite'; gid: string; name: string; members: string[]; epoch: number; admin: string; avatar?: string }
+  | { kind: 'ginvite'; gid: string; name: string; members: string[]; epoch: number; admin: string; avatar?: string; cor?: true }
   | { kind: 'gleave'; gid: string }
   | { kind: 'gbye'; gid: string }
   // --- channels (one-to-many broadcast; dark behind the access gate) ----------
@@ -649,7 +816,7 @@ export type Inner =
   // disambiguated by store lookup, never by id shape.
   // `relay` = the subscriber's non-default home relay (the makeInviteCode
   // rule), so a federated owner deposits posts into the right mailbox.
-  | { kind: 'csub'; chid: string; ts: number; relay?: string } // subscribe: possession of the channel code IS admission
+  | { kind: 'csub'; chid: string; ts: number; relay?: string; cor?: 1 } // subscribe: possession of the channel code IS admission
   // Owner → subscriber: confirmed + authoritative meta (higher epoch wins, like
   // ginvite) + the owner's welcome line, which the subscriber inserts as the
   // channel's first message (their client supplies a standard line when the
@@ -661,7 +828,7 @@ export type Inner =
   // `subs` (welcome + every post) = the subscriber count as of that frame, so
   // every subscriber's header can show it — refreshed at post cadence, which
   // is the only rhythm the channel has anyway.
-  | { kind: 'cwelcome'; chid: string; name: string; epoch: number; ts: number; about?: string; avatar?: string; welcome?: string; subs?: number; recent?: { id: string; ts: number; text: string }[] }
+  | { kind: 'cwelcome'; chid: string; name: string; epoch: number; ts: number; about?: string; avatar?: string; welcome?: string; subs?: number; recent?: { id: string; ts: number; text: string }[]; cor?: 1 }
   | { kind: 'cpost'; chid: string; id: string; ts: number; text: string; subs?: number }
   | { kind: 'cdel'; chid: string; id: string; ts: number } // owner retracts a post
   // A channel carries text and nothing else. `cfile-meta` (owner posts a photo
@@ -716,13 +883,14 @@ export type Inner =
   // agent that never asks), `effort` = reasoning effort.
   // `progress` = how chatty the agent is ('all' forwards every note, 'final'
   // reports only the result — the live card streams either way).
-  | { kind: 'a-status'; ts: number; state: string; model: string; models: string[]; queue: { id: string; title: string; state: string }[]; recent?: { title: string; ok: boolean; at: number }[]; project?: string; branch?: string; mode?: string; effort?: string; progress?: string }
+  | { kind: 'a-status'; ts: number; state: string; model: string; models: string[]; queue: { id: string; title: string; state: string }[]; recent?: { title: string; ok: boolean; at: number }[]; project?: string; branch?: string; mode?: string; effort?: string; progress?: string; bg?: number }
   // `a-ctl` (owner→bridge): switch the model / permission mode / reasoning
   // effort, cancel a task (id or 'all'), reorder a queued task (`move` it to
   // index `to` among the queued), promote a queued task into the RUNNING one
-  // (`steer` — its text is injected into the live turn), or ask for a fresh
-  // status. `ts` lets the bridge ignore a mailbox-stale cancel.
-  | { kind: 'a-ctl'; ts: number; model?: string; cancel?: string; sync?: true; mode?: string; effort?: string; progress?: string; move?: { id: string; to: number }; steer?: string }
+  // (`steer` — its text is injected into the live turn), rewrite a queued
+  // task's prompt (`retext`), or ask for a fresh status. `ts` lets the bridge
+  // ignore a mailbox-stale cancel.
+  | { kind: 'a-ctl'; ts: number; model?: string; cancel?: string; sync?: true; mode?: string; effort?: string; progress?: string; move?: { id: string; to: number }; steer?: string; retext?: { id: string; text: string } }
   // `a-ask` (bridge→owner): a structured question that upgrades the plain
   // numbered-options `msg` (which carries the push) into tappable option chips.
   // `msgId` ties it to that companion message; the owner answers with a `msg`.
@@ -872,11 +1040,14 @@ export type Inner =
   // an unknown op drops the frame (null), so this family grows without new kinds.
   // `peer` is the conversation: a contact pk or a group gid.
   | { kind: 'dev-sync'; op: 'echo'; ts: number; peer: string; inner: Inner } // a message I sent elsewhere
-  | { kind: 'dev-sync'; op: 'read'; ts: number; peer: string; ids: string[]; upto?: number } // I read these elsewhere; `upto` = max message ts read (a watermark that survives the mailbox race where a read beats its message)
+  | { kind: 'dev-sync'; op: 'act'; ts: number; peer: string; inner: Inner } // a CONTACT's act (react/edit/del/nopv) that reached this device — mirrored so my other devices converge even when the contact fanned to one of them only (the echo's twin for the other person's acts; `peer` = the conversation it landed in)
+  | { kind: 'dev-sync'; op: 'read'; ts: number; peer: string; ids: string[]; upto?: number; clr?: true; rt?: string[] } // I read these elsewhere; `upto` = max message ts read (a watermark that survives the mailbox race where a read beats its message). `clr` marks the read that left NOTHING unread anywhere: net.ts restates the last read with it, and relayFrame turns it into the relay's lock-screen clear wake for my other devices (the sibling's apply is an idempotent repeat either way). `rt` (v1.713) is the PER-CHAT twin: the opaque clear tags (cleartag.ts) of the chats this read covered, which relayFrame hands the relay as the `clrt` hint — the sibling's SW takes exactly those chats' rows off its bundle, the relay learns only a random string
+  | { kind: 'dev-sync'; op: 'clearkey'; ts: number; key: string } // the account's clear-tag secret (cleartag.ts), primary → linked devices: minted once, mirrored on link and re-sent by the device-online repair. v2-only from the identity pk, like the roster
   | { kind: 'dev-sync'; op: 'receipt'; ts: number; peer: string; from: string; ids: string[]; status: 'delivered' | 'read' } // a contact's ack/read advanced one of MY outbound rows on another of my devices — converge this device's copy, so "Read"/"Delivered" agrees across my devices even when the contact's no-retry receipt reached only one of them. `peer` = contact pk (1:1) | gid (group); `from` = the contact/member the receipt is FROM (the deliv key for a group row)
   | { kind: 'dev-sync'; op: 'contact-add'; ts: number; peer: string; name: string; caps?: string[] }
   | { kind: 'dev-sync'; op: 'contact-del'; ts: number; peer: string }
   | { kind: 'dev-sync'; op: 'mute'; ts: number; peer: string; muted: boolean } // muted a chat elsewhere; `peer` = contact pk | gid
+  | { kind: 'dev-sync'; op: 'hidden'; ts: number; peer: string; chat: boolean; note: boolean } // one chat's two VIEW flags as a snapshot: `chat` = archived out of the Chats list (⋯ → Archive chat / Settings → Archived), `note` = its note hidden from the Notes list. Authored on ANY device (syncs both ways) and re-sent by the primary's device-online repair; `ts` is the chat's own `hiddenAt` clock, never the send time, so the receiver's last-writer-wins can't be beaten by a replay. `peer` = contact pk | gid | chid
   // The WHOLE blocklist, not one pk — absence has to mean "not blocked", or a
   // device that missed an UNblock could never converge (an add-only op can only
   // ever grow). Sent on every change and re-gossiped when a device comes back.
@@ -890,6 +1061,12 @@ export type Inner =
   // sent on every change, re-gossiped when a device comes back, and seeded by
   // the link snapshot's settings/contacts.
   | { kind: 'dev-sync'; op: 'dis'; ts: number; ttl: number; mode: 'all' | 'pick'; chats: { peer: string; ttl: number }[] }
+  // My WHOLE Work Mode config: the master switch, every work-flagged chat id
+  // (contact pk / gid / chid — a chat absent from `ids` is not work), the manual
+  // Feierabend override and the work-hours schedule. Full snapshot + LWW by `ts`
+  // (the `dis` shape, for the same convergence reason). `fbOn` is tri-state on
+  // purpose (see Settings.workFbOn); absent optional = clear that field.
+  | { kind: 'dev-sync'; op: 'work'; ts: number; on: boolean; ids: string[]; fbOn?: boolean; fbAt?: number; schedOn?: boolean; schedDays?: number[]; schedStart?: string; schedEnd?: string }
   // My WHOLE Mr. Translate config (my writing language + every per-chat
   // destination; a chat absent from `chats` has translation off). Full
   // snapshot + LWW by `ts`, exactly the `dis` shape and for the same reason:
@@ -902,7 +1079,7 @@ export type Inner =
   // language on this one.
   | { kind: 'dev-sync'; op: 'xlate'; ts: number; myLang?: string; chats: { peer: string; to: string }[]; readLang?: string; rxChats?: { peer: string; said?: string; off?: true }[] }
   | { kind: 'dev-sync'; op: 'group-state'; ts: number; gid: string; pending?: boolean; removed?: boolean } // I accepted (pending:false) / left (removed:true) a group elsewhere
-  | { kind: 'dev-sync'; op: 'group'; ts: number; gid: string; name: string; members: string[]; admin: string; epoch: number; pending?: boolean; removed?: boolean; avatar?: string } // full roster gossip, primary → linked device on its return (heals a lost one-shot ginvite mirror)
+  | { kind: 'dev-sync'; op: 'group'; ts: number; gid: string; name: string; members: string[]; admin: string; epoch: number; pending?: boolean; removed?: boolean; avatar?: string; cor?: true } // full roster gossip, primary → linked device on its return (heals a lost one-shot ginvite mirror)
   // The full channel record, primary → linked device (one-shot on change AND in
   // the reconnect gossip — its own standing repair, like op:'group'). Epoch is
   // the LWW clock. `subscribers`/`subRelays` ride only for a channel I OWN;
@@ -915,7 +1092,7 @@ export type Inner =
   // One-shot, idempotent by post id; a missed mirror heals through the history
   // gap repair below (op:'hist'), like every other content mirror.
   | { kind: 'dev-sync'; op: 'channel-post'; ts: number; chid: string; post: { id: string; ts: number; text: string } }
-  | { kind: 'dev-sync'; op: 'contact-profile'; ts: number; peer: string; name: string; avatar?: string; status?: StatusLine; bio?: string; link?: string; zen?: true; caps?: string[]; seen?: number } // a contact's public profile as the primary last heard it — their hello lands only where THEY sent it. `seen` = the sender's stored last-seen (ms), so a linked device converges on the primary's value instead of guessing its own
+  | { kind: 'dev-sync'; op: 'contact-profile'; ts: number; peer: string; name: string; avatar?: string; status?: StatusLine; bio?: string; link?: string; zen?: true; fb?: true; knk?: true; caps?: string[]; seen?: number } // a contact's public profile as the primary last heard it — their hello lands only where THEY sent it. `seen` = the sender's stored last-seen (ms), so a linked device converges on the primary's value instead of guessing its own. `knk` mirrors the contact's COR-notifications opt-in so any device can knock
   | { kind: 'dev-sync'; op: 'contact-devices'; ts: number; peer: string; epoch: number; devices: { pk: string; name?: string; at?: number }[] } // a contact's linked-device roster as the PRIMARY last applied it. Their `dev-list` is v2-only and a linked device can never complete a ratchet with them (mayContentSend blocks its dr-ack), so their roster reaches my devices ONLY through here — without it my laptop cannot attribute that contact's device frames and mints an unhealable "Unknown" chat. Same shape and epoch rule as `dev-list`; the receiver re-runs the full applyDevList guard locally.
   | { kind: 'dev-sync'; op: 'contact-override'; ts: number; peer: string; nickname?: string; avatar?: string } // MY local override of a contact (custom name + custom photo) — authored on ANY device, so it syncs BOTH ways (unlike contact-profile). Full snapshot: an absent field means that override is cleared. `avatar` = the custom photo → the receiver's `customAvatar`.
   | { kind: 'dev-sync'; op: 'profile'; ts: number; name: string; avatar?: string; status?: StatusLine; zen?: true; relay?: string }
@@ -924,7 +1101,26 @@ export type Inner =
   // gid, or the account identity pk (the self note). Attachment BYTES never ride
   // this frame — blocks carry fid+meta and the sibling pulls them through the
   // ordinary file-req chunk machinery.
-  | { kind: 'dev-sync'; op: 'note'; ts: number; id: string; doc: string; updatedAt: number }
+  //
+  // `bo` ("built on") is the stamp of the version the SENDER last received from a
+  // sibling — its `StoredNote.baseAt`. A receiver whose own stamp equals it
+  // knows the sender built on exactly what it holds and fast-forwards; one that
+  // has edited since merges the two against the version they shared instead of
+  // letting the newer stamp replace the older doc whole. Optional: absent from
+  // a sender that never received (or an older build), and ignored by one.
+  | { kind: 'dev-sync'; op: 'note'; ts: number; id: string; doc: string; updatedAt: number; bo?: number }
+  // One slice (i of n) of a doc too big for a frame — same id + updatedAt on
+  // every slice, joined in order on arrival and then applied exactly like
+  // `note`. NOTE_PART_BYTES sizes a slice, NOTE_PARTS_MAX bounds the count.
+  // Old builds drop the op unread (the digest repair re-offers once they update).
+  | { kind: 'dev-sync'; op: 'note-part'; ts: number; id: string; updatedAt: number; i: number; n: number; doc: string; bo?: number }
+  // The notes' standing repair: every note's subject + the updatedAt
+  // this device holds for it, offered to a sibling on its return / on a fresh
+  // ratchet. The receiver pushes (op:'note') whatever it holds newer and answers
+  // with a digest of just what it holds older or not at all (`at: 0`), which
+  // the first side then pushes — two hops, no third op. Authored on ANY device
+  // (notes are), v2-only like `note`. Old builds drop the op unread.
+  | { kind: 'dev-sync'; op: 'note-digest'; ts: number; notes: NoteDigestEntry[] }
   // Message-history gap repair between my own devices — the standing repair for
   // every content mirror (echoes, contact fan-outs) that is otherwise a one-shot
   // deposit: evicted from a mailbox (7d TTL, cap pressure) or dropped on a
@@ -937,9 +1133,19 @@ export type Inner =
   // wire id cap; their echo remains the carrier), unopened inbound view-once
   // (single-surface until revealed). Tombstoned rows fill as tombstones and
   // deleted ids ride `del`, so a fill can never resurrect a deleted message.
-  | { kind: 'dev-sync'; op: 'hist'; ts: number; seq: number; convos: HistConvoDigest[] }
+  | { kind: 'dev-sync'; op: 'hist'; ts: number; seq: number; convos: HistConvoDigest[]; ask?: 1 }
   | { kind: 'dev-sync'; op: 'hist-req'; ts: number; convo: string; ids: string[] }
   | { kind: 'dev-sync'; op: 'hist-fill'; ts: number; convo: string; rows: HistRow[] }
+  // Chats deleted on one of my devices, with WHEN — the account-level tombstone
+  // behind the repair above. `contact-del` already mirrors the deletion, but it
+  // is a one-shot with no standing repair: a sibling that was offline past the
+  // mailbox TTL keeps the whole conversation, and refills it the moment the
+  // person writes again and re-mints the contact. This op carries the watermark
+  // instead of the removal, so it is safe to re-gossip on every device-online
+  // (it empties history up to `at` and never touches the contact or anything
+  // newer), which is what makes the delete converge. Old builds drop the op and
+  // keep today's one-shot behaviour.
+  | { kind: 'dev-sync'; op: 'wiped'; ts: number; convos: { convo: string; at: number }[] }
   | { kind: 'dev-sync'; op: 'unlink'; ts: number } // linked device detached itself
   // Best-effort remote wipe, primary → a revoked device. `epoch` must exceed the
   // receiver's roster epoch so a replayed wipe can't kill a re-linked device.
@@ -1097,6 +1303,23 @@ export function decodeFrame(rawText: string, theirPk: Uint8Array, mySk: Uint8Arr
 /** Whitelist-rebuild a msg/gmsg link preview. A bad `url` (or none) drops the
  *  whole preview; a bad optional field drops just that field — the message
  *  itself always survives (mirrors the hello avatar handling, never a throw). */
+/** The `ptn` heal hint: a positive integer counter, junk drops the FIELD (never
+ *  the frame — old senders omit it, and a hostile value can only harm the
+ *  sender's own delivery axis anyway; the fold in cormode.ts clamps again). */
+function validPtn(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 && raw <= 2 ** 31 ? raw : undefined
+}
+/** `ptc` = the per-message pickup-tag counter THIS message was minted under
+ *  (msg/file-meta, sealed like the rest). It lets the recipient advance its
+ *  receive window whatever road the message took (a floor deposit, a re-drive
+ *  under a fresh tag, a carrier), where before only a carrier hand-over under
+ *  the window's own tag could — the wedge behind "their messages never arrive"
+ *  once a hole opened. Zero is a valid counter here (the first message of an
+ *  axis); junk drops the field. */
+function validPtc(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 2 ** 31 ? raw : undefined
+}
+
 function validPreview(raw: unknown): LinkPreview | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined
   const p = raw as Record<string, unknown>
@@ -1319,6 +1542,7 @@ function validHistRow(x: unknown): HistRow | null {
     if (typeof o['size'] === 'number' && Number.isInteger(o['size']) && o['size'] >= 0 && o['size'] <= MAX_FILE_SIZE) base.size = o['size']
     if (isId(o['album'])) base.album = o['album']
     Object.assign(base, validVoice(o))
+    if (o['sticker'] === true) base.sticker = true
     if (o['deferred'] === true) base.deferred = true
   }
   if (once) return base // chip shape: no text/preview/reply/reactions/fk
@@ -1388,6 +1612,39 @@ export function clampStatusLine(s: StatusLine | undefined, now: number): StatusL
   return { text: s.text, at: Math.min(s.at, now), until, ...(s.mute ? { mute: true as const } : {}) }
 }
 
+/** How far in the future a hello's mint stamp (`at`, the SENDER's wall clock)
+ *  may run before the receiver stops believing it. The stamp orders hellos so
+ *  a custody-delayed copy can't roll a profile back — but stored raw, ONE hello
+ *  minted on a badly future-skewed clock out-orders every honest hello that
+ *  follows, freezing the contact's profile, caps and PQ key forever (the
+ *  hello-poisoning hole behind the v1.631 stale-ek session forks). */
+export const HELLO_AT_SKEW_MAX_MS = 48 * 3_600_000
+
+/** Receiver-side policy for the stored hello stamp: never persist a stamp more
+ *  than the skew allowance ahead of OUR clock. A same-skewed sender's next
+ *  hello clamps to the same value and still applies (the order guard is
+ *  strictly-less-than). */
+export function clampHelloAt(at: number, now: number): number {
+  return Math.min(at, now + HELLO_AT_SKEW_MAX_MS)
+}
+
+/** True when a STORED hello stamp could not have been minted honestly — it sits
+ *  beyond the skew allowance, i.e. it predates the clamp above (or the clock
+ *  that minted it was insane). The order guard must ignore it, or the contact
+ *  is frozen on a poisoned stamp forever. */
+export function helloAtPoisoned(storedAt: number | undefined, now: number): boolean {
+  return typeof storedAt === 'number' && storedAt > now + HELLO_AT_SKEW_MAX_MS
+}
+
+/** A content frame's stated conversation lane: absent (the ordinary chat),
+ *  'cor' (the carrier-lane chat), or null for a lane this build has never heard
+ *  of — the caller DROPS that frame (chat-del's valve) rather than file it where
+ *  it does not belong. */
+function validLane(o: Record<string, unknown>): 'cor' | undefined | null {
+  if (o['lane'] === undefined) return undefined
+  return o['lane'] === 'cor' ? 'cor' : null
+}
+
 function validateInner(raw: unknown): Inner | null {
   if (typeof raw !== 'object' || raw === null) throw new ProtocolError('bad inner shape')
   const o = raw as Record<string, unknown>
@@ -1402,7 +1659,7 @@ function validateInner(raw: unknown): Inner | null {
       // Optional capability advertisement (e.g. ['g'] = supports group chat).
       // Unknown to old builds, which simply ignore it.
       const caps = Array.isArray(o['caps'])
-        ? o['caps'].filter((c): c is string => typeof c === 'string' && c.length <= 8).slice(0, 16)
+        ? o['caps'].filter((c): c is string => typeof c === 'string' && c.length <= 8).slice(0, 24)
         : undefined
       // An invalid gid drops the field but keeps the hello (like avatar/caps).
       const gid = isGid(o['gid']) ? o['gid'] : undefined
@@ -1435,7 +1692,13 @@ function validateInner(raw: unknown): Inner | null {
       // Admission wall: the per-contact token the sender hands me so my future
       // messages to them clear their relay (bearer string; junk drops the field).
       const admitTok = typeof o['admitTok'] === 'string' && o['admitTok'].length > 0 && o['admitTok'].length <= 64 ? o['admitTok'] : undefined
-      return { kind: 'hello', name: o['name'], pk: o['pk'], ...(at ? { at } : {}), ...(avatar ? { avatar } : {}), ...(caps ? { caps } : {}), ...(gid ? { gid } : {}), ...(status ? { status } : {}), ...(o['zen'] === true ? { zen: true as const } : {}), ...(relay ? { relay } : {}), ...(relayInvite ? { relayInvite } : {}), ...(rdv ? { rdv } : {}), ...(rdvh ? { rdvh } : {}), ...(rdvs ? { rdvs } : {}), ...(bio ? { bio } : {}), ...(link ? { link } : {}), ...(admitTok ? { admitTok } : {}) }
+      // `fb` only ever qualifies `zen` — kept out on its own so a stray flag can
+      // never paint a sunset over a contact who is simply reachable.
+      // Post-quantum encapsulation key (ML-KEM-768). Field-presence IS the PQ
+      // capability (the caps array is at its 16-slot ceiling). Junk drops the
+      // field, never the frame; absence is a full-snapshot clear, handled on apply.
+      const pqk = isB64uBytes(o['pqk'], PQ_EK_BYTES) ? (o['pqk'] as string) : undefined
+      return { kind: 'hello', name: o['name'], pk: o['pk'], ...(at ? { at } : {}), ...(avatar ? { avatar } : {}), ...(caps ? { caps } : {}), ...(gid ? { gid } : {}), ...(status ? { status } : {}), ...(o['zen'] === true ? { zen: true as const } : {}), ...(o['zen'] === true && o['fb'] === true ? { fb: true as const } : {}), ...(o['knk'] === true ? { knk: true as const } : {}), ...(relay ? { relay } : {}), ...(relayInvite ? { relayInvite } : {}), ...(rdv ? { rdv } : {}), ...(rdvh ? { rdvh } : {}), ...(rdvs ? { rdvs } : {}), ...(bio ? { bio } : {}), ...(link ? { link } : {}), ...(admitTok ? { admitTok } : {}), ...(pqk ? { pqk } : {}) }
     }
     case 'msg': {
       if (!isId(o['id']) || !isTs(o['ts'])) throw new ProtocolError('bad msg')
@@ -1448,19 +1711,34 @@ function validateInner(raw: unknown): Inner | null {
       const via = isPk(o['via']) ? o['via'] : undefined // whitelist; junk is dropped
       const orig = validOrig(o['orig'])
       const tag = o['tag'] === 'plan' ? ('plan' as const) : undefined // whitelist; junk is dropped
-      return { kind: 'msg', id: o['id'], ts: o['ts'], text: o['text'], ...(replyTo ? { replyTo } : {}), ...(preview ? { preview } : {}), ...(face ? { face } : {}), ...(via ? { via } : {}), ...(orig ? { orig } : {}), ...(tag ? { tag } : {}), ...validDisFields(o) }
+      const ptn = validPtn(o['ptn'])
+      const ptc = validPtc(o['ptc'])
+      const lane = validLane(o)
+      if (lane === null) return null // a lane this build can't file — drop, never misfile
+      return { kind: 'msg', id: o['id'], ts: o['ts'], text: o['text'], ...(replyTo ? { replyTo } : {}), ...(preview ? { preview } : {}), ...(face ? { face } : {}), ...(via ? { via } : {}), ...(orig ? { orig } : {}), ...(tag ? { tag } : {}), ...(ptn !== undefined ? { ptn } : {}), ...(ptc !== undefined ? { ptc } : {}), ...validDisFields(o), ...(lane ? { lane } : {}) }
     }
     case 'edit': {
       if (!isId(o['id']) || !isTs(o['ts'])) throw new ProtocolError('bad edit')
       if (typeof o['text'] !== 'string' || o['text'].length === 0 || o['text'].length > MAX_TEXT) throw new ProtocolError('bad edit text')
       const via = isPk(o['via']) ? o['via'] : undefined
       const orig = validOrig(o['orig'])
-      return { kind: 'edit', id: o['id'], ts: o['ts'], text: o['text'], ...(via ? { via } : {}), ...(orig ? { orig } : {}) }
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'edit', id: o['id'], ts: o['ts'], text: o['text'], ...(via ? { via } : {}), ...(orig ? { orig } : {}), ...(lane ? { lane } : {}) }
     }
     case 'del': {
       if (!isId(o['id'])) throw new ProtocolError('bad del')
       const via = isPk(o['via']) ? o['via'] : undefined
-      return { kind: 'del', id: o['id'], ...(via ? { via } : {}) }
+      const lane = validLane(o)
+      if (lane === null) return null
+      const ts = isTs(o['ts']) ? o['ts'] : undefined
+      return { kind: 'del', id: o['id'], ...(ts ? { ts } : {}), ...(via ? { via } : {}), ...(lane ? { lane } : {}) }
+    }
+    case 'nopv': {
+      if (!isId(o['id'])) throw new ProtocolError('bad nopv')
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'nopv', id: o['id'], ...(lane ? { lane } : {}) }
     }
     case 'react': {
       // emoji is a short opaque string ('' removes). Capped, not whitelisted, so
@@ -1468,7 +1746,10 @@ function validateInner(raw: unknown): Inner | null {
       if (!isId(o['id'])) throw new ProtocolError('bad react')
       if (typeof o['emoji'] !== 'string' || o['emoji'].length > 16) throw new ProtocolError('bad react emoji')
       const via = isPk(o['via']) ? o['via'] : undefined
-      return { kind: 'react', id: o['id'], emoji: o['emoji'], ...(via ? { via } : {}) }
+      const rts = isTs(o['ts']) ? o['ts'] : undefined // optional; junk drops the FIELD (old senders omit it)
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'react', id: o['id'], emoji: o['emoji'], ...(rts !== undefined ? { ts: rts } : {}), ...(via ? { via } : {}), ...(lane ? { lane } : {}) }
     }
     case 'dis': {
       // ttl = 0 is meaningful ("I turned it off"), so the range check admits it.
@@ -1476,12 +1757,16 @@ function validateInner(raw: unknown): Inner | null {
       if (typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl < 0 || ttl > MAX_DIS_TTL_S) throw new ProtocolError('bad dis')
       if (!isTs(o['ts'])) throw new ProtocolError('bad dis')
       const via = isPk(o['via']) ? o['via'] : undefined
-      return { kind: 'dis', ttl, ts: o['ts'], ...(via ? { via } : {}) }
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'dis', ttl, ts: o['ts'], ...(via ? { via } : {}), ...(lane ? { lane } : {}) }
     }
     case 'once-open': {
       if (!isId(o['id'])) throw new ProtocolError('bad once-open')
       const via = isPk(o['via']) ? o['via'] : undefined
-      return { kind: 'once-open', id: o['id'], ...(via ? { via } : {}) }
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'once-open', id: o['id'], ...(via ? { via } : {}), ...(lane ? { lane } : {}) }
     }
     case 'chat-del': {
       // No ids and no `via`: one conversation, named by `lane`, and nothing
@@ -1514,7 +1799,9 @@ function validateInner(raw: unknown): Inner | null {
     case 'once-again': {
       if (!isId(o['id'])) throw new ProtocolError('bad once-again')
       const via = isPk(o['via']) ? o['via'] : undefined
-      return { kind: 'once-again', id: o['id'], ...(via ? { via } : {}) }
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'once-again', id: o['id'], ...(via ? { via } : {}), ...(lane ? { lane } : {}) }
     }
     case 'ack':
     case 'read': {
@@ -1528,14 +1815,15 @@ function validateInner(raw: unknown): Inner | null {
       // and without it "Read 16:30" could sit beside "last seen hours ago" (plainly
       // impossible). Optional (older clients omit it); the receiver clamps it to
       // now, so a bogus future time can't fake recent activity.
-      if (typeof o['at'] === 'number' && o['at'] > 0) {
-        return { kind: o['kind'], ids: ids as string[], at: o['at'] }
-      }
-      return { kind: o['kind'], ids: ids as string[] }
+      const at = typeof o['at'] === 'number' && o['at'] > 0 ? o['at'] : undefined
+      const ptn = validPtn(o['ptn'])
+      return { kind: o['kind'], ids: ids as string[], ...(at !== undefined ? { at } : {}), ...(ptn !== undefined ? { ptn } : {}) }
     }
     case 'typing': {
       if (typeof o['on'] !== 'boolean') throw new ProtocolError('bad typing')
-      return { kind: 'typing', on: o['on'] }
+      const lane = validLane(o)
+      if (lane === null) return null
+      return { kind: 'typing', on: o['on'], ...(lane ? { lane } : {}) }
     }
     case 'file-meta': {
       if (!isId(o['id']) || !isTs(o['ts']) || !isFid(o['fid'])) throw new ProtocolError('bad file-meta')
@@ -1553,6 +1841,8 @@ function validateInner(raw: unknown): Inner | null {
       if (chunks !== chunkCount(o['size'])) throw new ProtocolError('chunk count mismatch')
       const via = isPk(o['via']) ? o['via'] : undefined
       const fk = isPk(o['fk']) ? o['fk'] : undefined // whitelist; an fkRoot shares a pk's 32-byte size
+      const lane = validLane(o)
+      if (lane === null) return null
       return {
         kind: 'file-meta',
         id: o['id'],
@@ -1566,7 +1856,10 @@ function validateInner(raw: unknown): Inner | null {
         ...(fk ? { fk } : {}),
         ...(isId(o['album']) ? { album: o['album'] as string } : {}), // whitelist; junk drops the field
         ...validVoice(o),
+        ...(o['sticker'] === true ? { sticker: true as const } : {}), // whitelist; junk drops the field
         ...validDisFields(o),
+        ...(validPtc(o['ptc']) !== undefined ? { ptc: validPtc(o['ptc']) } : {}),
+        ...(lane ? { lane } : {}),
       }
     }
     case 'file-done': {
@@ -1618,6 +1911,10 @@ function validateInner(raw: unknown): Inner | null {
       return { kind: 'bye' }
     case 'gone':
       return { kind: 'gone' }
+    case 'seen': {
+      if (typeof o['at'] !== 'number' || !Number.isFinite(o['at']) || o['at'] <= 0) throw new ProtocolError('bad seen')
+      return { kind: 'seen', at: o['at'] }
+    }
     case 'hi-avatar-req':
       return { kind: 'hi-avatar-req' }
     case 'hi-avatar': {
@@ -1643,7 +1940,10 @@ function validateInner(raw: unknown): Inner | null {
         throw new ProtocolError('bad chunk count')
       }
       if (achunks !== chunkCount(o['size'])) throw new ProtocolError('chunk count mismatch')
-      return { kind: 'hi-avatar-meta', fid: o['fid'], size: o['size'], chunks: achunks }
+      // A face tag is exactly what faceTag mints (12 bytes, b64url). Anything else
+      // reads as absent — which an own device treats as "not my photo".
+      const face = typeof o['face'] === 'string' && /^[A-Za-z0-9_-]{16}$/.test(o['face']) ? o['face'] : undefined
+      return { kind: 'hi-avatar-meta', fid: o['fid'], size: o['size'], chunks: achunks, ...(face ? { face } : {}) }
     }
     case 'gmsg': {
       if (!isGid(o['gid']) || !isPk(o['sender']) || !isId(o['id']) || !isTs(o['ts'])) throw new ProtocolError('bad gmsg')
@@ -1671,10 +1971,46 @@ function validateInner(raw: unknown): Inner | null {
       if (!isGid(o['gid']) || !isPk(o['sender']) || !isId(o['id'])) throw new ProtocolError('bad gdel')
       return { kind: 'gdel', gid: o['gid'], sender: o['sender'], id: o['id'] }
     }
+    case 'gnopv': {
+      if (!isGid(o['gid']) || !isPk(o['sender']) || !isId(o['id'])) throw new ProtocolError('bad gnopv')
+      return { kind: 'gnopv', gid: o['gid'], sender: o['sender'], id: o['id'] }
+    }
+    case 'ghist': {
+      // The member-to-member control-act repair (C4). A junk ACT drops alone —
+      // one malformed entry must not cost the group the rest of the repair
+      // (the dis-chats contract) — but a malformed FRAME still throws, so a
+      // bad gid/sender can never reach the group plane's trust gate.
+      if (!isGid(o['gid']) || !isPk(o['sender'])) throw new ProtocolError('bad ghist')
+      const raw = o['acts']
+      if (!Array.isArray(raw) || raw.length > MAX_GROUP_ACTS) throw new ProtocolError('bad ghist acts')
+      const acts: GroupAct[] = []
+      for (const a of raw) {
+        if (typeof a !== 'object' || a === null) continue
+        const e = a as Record<string, unknown>
+        if (!isId(e['id'])) continue
+        // Tombstone outranks everything: a deleted row keeps no text or
+        // reactions, so a frame claiming both is honoured as the delete only.
+        if (e['del'] === true) {
+          acts.push({ id: e['id'], del: true })
+          continue
+        }
+        const edited = isTs(e['edited']) ? e['edited'] : undefined
+        if (typeof e['text'] === 'string' && e['text'].length <= MAX_TEXT && edited !== undefined) {
+          const aOrig = validOrig(e['orig'])
+          acts.push({ id: e['id'], text: e['text'], edited, ...(aOrig ? { orig: aOrig } : {}) })
+          continue
+        }
+        // '' is a REMOVED reaction and must survive the round trip, so this
+        // tests the type rather than truthiness.
+        if (typeof e['react'] === 'string' && e['react'].length <= 16) acts.push({ id: e['id'], react: e['react'] })
+      }
+      return { kind: 'ghist', gid: o['gid'], sender: o['sender'], acts }
+    }
     case 'greact': {
       if (!isGid(o['gid']) || !isPk(o['sender']) || !isId(o['id'])) throw new ProtocolError('bad greact')
       if (typeof o['emoji'] !== 'string' || o['emoji'].length > 16) throw new ProtocolError('bad greact emoji')
-      return { kind: 'greact', gid: o['gid'], sender: o['sender'], id: o['id'], emoji: o['emoji'] }
+      const gts = isTs(o['ts']) ? o['ts'] : undefined // optional, as on react
+      return { kind: 'greact', gid: o['gid'], sender: o['sender'], id: o['id'], emoji: o['emoji'], ...(gts !== undefined ? { ts: gts } : {}) }
     }
     case 'gfile-meta': {
       if (!isGid(o['gid']) || !isPk(o['sender']) || !isId(o['id']) || !isTs(o['ts']) || !isFid(o['fid'])) {
@@ -1707,6 +2043,7 @@ function validateInner(raw: unknown): Inner | null {
         ...(gfk ? { fk: gfk } : {}),
         ...(isId(o['album']) ? { album: o['album'] as string } : {}), // whitelist; junk drops the field
         ...validVoice(o),
+        ...(o['sticker'] === true ? { sticker: true as const } : {}), // whitelist; junk drops the field
       }
     }
     case 'gack':
@@ -1740,7 +2077,12 @@ function validateInner(raw: unknown): Inner | null {
       }
       const gAvatar =
         typeof o['avatar'] === 'string' && o['avatar'].startsWith('data:image/') && o['avatar'].length <= 60_000 ? o['avatar'] : undefined
-      return { kind: 'ginvite', gid: o['gid'], name: o['name'], members: members as string[], epoch, admin: o['admin'], ...(gAvatar ? { avatar: gAvatar } : {}) }
+      // `cor` marks a COR GROUP — the group's own lane, set at creation and
+      // immutable after (applyGinvite ignores it for a group it already holds).
+      // An old build's validator strips the field and simply sees a normal
+      // group, which it treats normally — it could not ride carriers anyway;
+      // the roster gossip from an updated admin re-carries it after an update.
+      return { kind: 'ginvite', gid: o['gid'], name: o['name'], members: members as string[], epoch, admin: o['admin'], ...(gAvatar ? { avatar: gAvatar } : {}), ...(o['cor'] === true ? { cor: true as const } : {}) }
     }
     case 'gleave': {
       if (!isGid(o['gid'])) throw new ProtocolError('bad gleave')
@@ -1753,7 +2095,7 @@ function validateInner(raw: unknown): Inner | null {
     case 'csub': {
       if (!isGid(o['chid']) || !isTs(o['ts'])) throw new ProtocolError('bad csub')
       const csubRelay = validRelayUrl(o['relay']) // junk drops the field, like hello's
-      return { kind: 'csub', chid: o['chid'], ts: o['ts'], ...(csubRelay ? { relay: csubRelay } : {}) }
+      return { kind: 'csub', chid: o['chid'], ts: o['ts'], ...(csubRelay ? { relay: csubRelay } : {}), ...(o['cor'] === 1 ? { cor: 1 as const } : {}) }
     }
     case 'cwelcome': {
       if (!isGid(o['chid']) || !isTs(o['ts'])) throw new ProtocolError('bad cwelcome')
@@ -1781,7 +2123,7 @@ function validateInner(raw: unknown): Inner | null {
         }
         if (cRecent.length === 0) cRecent = undefined
       }
-      return { kind: 'cwelcome', chid: o['chid'], name: o['name'], epoch: cEpoch, ts: o['ts'], ...(cAbout ? { about: cAbout } : {}), ...(cAvatar ? { avatar: cAvatar } : {}), ...(cWelcome ? { welcome: cWelcome } : {}), ...(cwSubs !== undefined ? { subs: cwSubs } : {}), ...(cRecent ? { recent: cRecent } : {}) }
+      return { kind: 'cwelcome', chid: o['chid'], name: o['name'], epoch: cEpoch, ts: o['ts'], ...(cAbout ? { about: cAbout } : {}), ...(cAvatar ? { avatar: cAvatar } : {}), ...(cWelcome ? { welcome: cWelcome } : {}), ...(cwSubs !== undefined ? { subs: cwSubs } : {}), ...(cRecent ? { recent: cRecent } : {}), ...(o['cor'] === 1 ? { cor: 1 as const } : {}) }
     }
     case 'cpost': {
       if (!isGid(o['chid']) || !isId(o['id']) || !isTs(o['ts'])) throw new ProtocolError('bad cpost')
@@ -1893,7 +2235,13 @@ function validateInner(raw: unknown): Inner | null {
       const sMode = isLoose16(o['mode']) ? o['mode'] : undefined
       const sEffort = isLoose16(o['effort']) ? o['effort'] : undefined
       const sProgress = isLoose16(o['progress']) ? o['progress'] : undefined
-      return { kind: 'a-status', ts: o['ts'], state: o['state'], model: o['model'], models, queue, ...(recent.length ? { recent } : {}), ...(sProject ? { project: sProject } : {}), ...(sBranch ? { branch: sBranch } : {}), ...(sMode ? { mode: sMode } : {}), ...(sEffort ? { effort: sEffort } : {}), ...(sProgress ? { progress: sProgress } : {}) }
+      // Background tasks the agent's process is carrying (a gate watch, a long
+      // build) — the state where the turn is over but the agent is still
+      // watching something. Junk DROPS the field, never the frame: an old
+      // bridge sends none and an old phone ignores it, and either way the
+      // status beat itself has to survive.
+      const bg = typeof o['bg'] === 'number' && Number.isInteger(o['bg']) && o['bg'] > 0 && o['bg'] <= 99 ? o['bg'] : undefined
+      return { kind: 'a-status', ts: o['ts'], state: o['state'], model: o['model'], models, queue, ...(recent.length ? { recent } : {}), ...(sProject ? { project: sProject } : {}), ...(sBranch ? { branch: sBranch } : {}), ...(sMode ? { mode: sMode } : {}), ...(sEffort ? { effort: sEffort } : {}), ...(sProgress ? { progress: sProgress } : {}), ...(bg !== undefined ? { bg } : {}) }
     }
     case 'a-ctl': {
       if (!isTs(o['ts'])) throw new ProtocolError('bad a-ctl')
@@ -1909,8 +2257,17 @@ function validateInner(raw: unknown): Inner | null {
         const mv = o['move'] as Record<string, unknown>
         if (isId(mv['id']) && typeof mv['to'] === 'number' && Number.isInteger(mv['to']) && mv['to'] >= 0 && mv['to'] <= MAX_AGENT_QUEUE) move = { id: mv['id'], to: mv['to'] }
       }
-      if (!model && !cancel && !sync && !mode && !effort && !progress && !steer && !move) throw new ProtocolError('empty a-ctl')
-      return { kind: 'a-ctl', ts: o['ts'], ...(model ? { model } : {}), ...(cancel ? { cancel } : {}), ...(sync ? { sync } : {}), ...(mode ? { mode } : {}), ...(effort ? { effort } : {}), ...(progress ? { progress } : {}), ...(move ? { move } : {}), ...(steer ? { steer } : {}) }
+      // Rewrite a QUEUED task's prompt in place — the phone's queue sheet edits
+      // what a task will say before it runs. A junk field drops (the frame
+      // survives), and an older bridge that doesn't know the verb simply leaves
+      // the task as it was.
+      let retext: { id: string; text: string } | undefined
+      if (o['retext'] && typeof o['retext'] === 'object') {
+        const rt = o['retext'] as Record<string, unknown>
+        if (isId(rt['id']) && typeof rt['text'] === 'string' && rt['text'].length > 0 && rt['text'].length <= MAX_TEXT) retext = { id: rt['id'], text: rt['text'] }
+      }
+      if (!model && !cancel && !sync && !mode && !effort && !progress && !steer && !move && !retext) throw new ProtocolError('empty a-ctl')
+      return { kind: 'a-ctl', ts: o['ts'], ...(model ? { model } : {}), ...(cancel ? { cancel } : {}), ...(sync ? { sync } : {}), ...(mode ? { mode } : {}), ...(effort ? { effort } : {}), ...(progress ? { progress } : {}), ...(move ? { move } : {}), ...(steer ? { steer } : {}), ...(retext ? { retext } : {}) }
     }
     case 'a-ask': {
       if (!isId(o['ask']) || !isId(o['msgId'])) throw new ProtocolError('bad a-ask')
@@ -2027,11 +2384,27 @@ function validateInner(raw: unknown): Inner | null {
     }
     case 'dr-init': {
       if (!isSid(o['sid']) || !isPk(o['eph']) || !isPk(o['rpk'])) throw new ProtocolError('bad dr-init')
-      return { kind: 'dr-init', sid: o['sid'], eph: o['eph'], rpk: o['rpk'] }
+      // Hybrid PQ ciphertext (ML-KEM-768). Unlike hello.pqk, a PRESENT-but-junk
+      // kct is frame-fatal: silently dropping it would derive a classical root on
+      // one side and a hybrid root on the other — an undecryptable session. An
+      // honest build never emits a malformed kct; an old build omits it entirely.
+      if (o['kct'] !== undefined && !isB64uBytes(o['kct'], PQ_CT_BYTES)) throw new ProtocolError('bad dr-init kct')
+      return { kind: 'dr-init', sid: o['sid'], eph: o['eph'], rpk: o['rpk'], ...(o['kct'] !== undefined ? { kct: o['kct'] as string } : {}) }
     }
     case 'dr-ack': {
       if (!isSid(o['sid'])) throw new ProtocolError('bad dr-ack')
-      return { kind: 'dr-ack', sid: o['sid'] }
+      // pq:1 echo — the responder confirms it mixed the KEM secret. Whitelist: a
+      // value other than 1 drops the field, so an old responder (no field) reads
+      // as "classical" and the initiator falls back deterministically.
+      // kc — the key-confirmation tag (16-byte MAC over the derived session key,
+      // ratchet.ts confirmTag): the PROOF behind the pq claim. Optional both
+      // ways: an old responder never sends it (its absent ack stays accepted —
+      // the failure-streak heal covers unproven sessions), and an old initiator
+      // strips it here without noticing. Malformed shapes drop the field rather
+      // than the frame — a garbled proof must read as "no proof", never wedge
+      // the handshake.
+      const kc = isB64uBytes(o['kc'], 16) ? (o['kc'] as string) : undefined
+      return { kind: 'dr-ack', sid: o['sid'], ...(o['pq'] === 1 ? { pq: 1 as const } : {}), ...(kc ? { kc } : {}) }
     }
     case 'dr-reset': {
       if (!isSid(o['sid'])) throw new ProtocolError('bad dr-reset')
@@ -2280,8 +2653,14 @@ function validateInner(raw: unknown): Inner | null {
       if (!isTs(o['ts'])) throw new ProtocolError('bad dev-sync')
       switch (o['op']) {
         case 'echo': {
+          // isConvo, not isPk||isGid: a COR chat is a SEPARATE conversation
+          // keyed `cor:<pk>` (v1.358), and the echo mirrors under the
+          // CONVERSATION key — the pk-only check here silently rejected every
+          // mirror of a COR chat at the receiver since the lane existed (the
+          // sender never validates on encode, so nothing ever surfaced). Same
+          // fix on read/receipt/mute below; hist always accepted cor:.
           const peer = o['peer']
-          if (!isPk(peer) && !isGid(peer)) throw new ProtocolError('bad dev-sync peer')
+          if (!isConvo(peer)) throw new ProtocolError('bad dev-sync peer')
           // Re-validate the wrapped frame with the SAME machinery it would face
           // arriving bare. An echo of a kind this build can't render (unknown, or
           // outside the whitelist) drops the whole frame — a mirror can't carry
@@ -2291,19 +2670,38 @@ function validateInner(raw: unknown): Inner | null {
           if (!inner || !ECHOABLE.has(inner.kind)) return null
           return { kind: 'dev-sync', op: 'echo', ts: o['ts'], peer, inner }
         }
+        case 'act': {
+          // The other person's act, mirrored by the sibling that received it:
+          // the same nesting rule as an echo, narrowed to the four 1:1 acts a
+          // contact can make on a row (ACTABLE). Group acts never ride this
+          // op — every member fans them per device, and gossipGroupActsTo is
+          // their standing repair.
+          const peer = o['peer']
+          if (!isConvo(peer)) throw new ProtocolError('bad dev-sync peer')
+          const inner = validateInner(o['inner'])
+          if (!inner || !ACTABLE.has(inner.kind)) return null
+          return { kind: 'dev-sync', op: 'act', ts: o['ts'], peer, inner }
+        }
         case 'read': {
           const peer = o['peer']
-          if (!isPk(peer) && !isGid(peer)) throw new ProtocolError('bad dev-sync peer')
+          if (!isConvo(peer)) throw new ProtocolError('bad dev-sync peer')
           const ids = o['ids']
           if (!Array.isArray(ids) || ids.length === 0 || ids.length > 256 || !ids.every(isId)) {
             throw new ProtocolError('bad dev-sync read')
           }
           const upto = typeof o['upto'] === 'number' && Number.isFinite(o['upto']) && o['upto'] > 0 ? o['upto'] : undefined
-          return { kind: 'dev-sync', op: 'read', ts: o['ts'], peer, ids: ids as string[], ...(upto ? { upto } : {}) }
+          // Junk tags drop silently (never the whole read): the sibling's apply
+          // never looks at them, and the relay hint is best-effort.
+          const rt = Array.isArray(o['rt']) ? (o['rt'] as unknown[]).filter(isClearTag).slice(0, CLEAR_TAGS_MAX) : []
+          return { kind: 'dev-sync', op: 'read', ts: o['ts'], peer, ids: ids as string[], ...(upto ? { upto } : {}), ...(o['clr'] === true ? { clr: true as const } : {}), ...(rt.length ? { rt } : {}) }
+        }
+        case 'clearkey': {
+          if (!isClearKey(o['key'])) throw new ProtocolError('bad dev-sync clearkey')
+          return { kind: 'dev-sync', op: 'clearkey', ts: o['ts'], key: o['key'] }
         }
         case 'receipt': {
           const peer = o['peer']
-          if (!isPk(peer) && !isGid(peer)) throw new ProtocolError('bad dev-sync peer')
+          if (!isConvo(peer)) throw new ProtocolError('bad dev-sync peer')
           if (!isPk(o['from'])) throw new ProtocolError('bad dev-sync receipt from')
           const ids = o['ids']
           if (!Array.isArray(ids) || ids.length === 0 || ids.length > 256 || !ids.every(isId)) {
@@ -2321,7 +2719,7 @@ function validateInner(raw: unknown): Inner | null {
             throw new ProtocolError('bad dev-sync name')
           }
           const caps = Array.isArray(o['caps'])
-            ? o['caps'].filter((c): c is string => typeof c === 'string' && c.length <= 8).slice(0, 16)
+            ? o['caps'].filter((c): c is string => typeof c === 'string' && c.length <= 8).slice(0, 24)
             : undefined
           return { kind: 'dev-sync', op: 'contact-add', ts: o['ts'], peer, name: o['name'], ...(caps ? { caps } : {}) }
         }
@@ -2332,8 +2730,16 @@ function validateInner(raw: unknown): Inner | null {
         }
         case 'mute': {
           const peer = o['peer']
-          if (!isPk(peer) && !isGid(peer)) throw new ProtocolError('bad dev-sync peer')
+          if (!isConvo(peer)) throw new ProtocolError('bad dev-sync peer')
           return { kind: 'dev-sync', op: 'mute', ts: o['ts'], peer, muted: o['muted'] === true }
+        }
+        case 'hidden': {
+          const peer = o['peer']
+          if (!isConvo(peer)) throw new ProtocolError('bad dev-sync peer')
+          // strict booleans, like mute: anything else reads as "shown" — the
+          // safe side, since a chat wrongly shown is a tap away from re-archiving
+          // and a chat wrongly hidden looks deleted.
+          return { kind: 'dev-sync', op: 'hidden', ts: o['ts'], peer, chat: o['chat'] === true, note: o['note'] === true }
         }
         case 'blocklist': {
           // A full snapshot, so an EMPTY list is legal and meaningful ("nothing
@@ -2364,6 +2770,24 @@ function validateInner(raw: unknown): Inner | null {
             if (isPk(e['peer']) && typeof t === 'number' && Number.isInteger(t) && t >= 0 && t <= MAX_DIS_TTL_S) chats.push({ peer: e['peer'], ttl: t })
           }
           return { kind: 'dev-sync', op: 'dis', ts: o['ts'], ttl, mode: o['mode'], chats }
+        }
+        case 'work': {
+          // The blocklist discipline, not dis's: `ids` is a full snapshot where
+          // absence means "not work", so an individually-dropped junk id would
+          // silently unflag that chat on the receiver — a bad entry drops the
+          // WHOLE frame. Junk optional config fields degrade to absent instead:
+          // a garbled schedule field must not stall the flag set's convergence.
+          const ids = o['ids']
+          if (!Array.isArray(ids) || ids.length > 2048 || !ids.every((x) => isPk(x) || isGid(x))) throw new ProtocolError('bad dev-sync work ids')
+          const fbOn = typeof o['fbOn'] === 'boolean' ? o['fbOn'] : undefined
+          const fbAt = typeof o['fbAt'] === 'number' && Number.isFinite(o['fbAt']) && o['fbAt'] > 0 ? o['fbAt'] : undefined
+          const schedOn = o['schedOn'] === true ? (true as const) : undefined
+          const rawDays = o['schedDays']
+          const schedDays = Array.isArray(rawDays) ? [...new Set(rawDays.filter((n): n is number => Number.isInteger(n) && n >= 0 && n <= 6))].slice(0, 7) : undefined
+          const hhmm = (v: unknown): string | undefined => (typeof v === 'string' && /^\d{2}:\d{2}$/.test(v) ? v : undefined)
+          const schedStart = hhmm(o['schedStart'])
+          const schedEnd = hhmm(o['schedEnd'])
+          return { kind: 'dev-sync', op: 'work', ts: o['ts'], on: o['on'] === true, ids: ids as string[], ...(fbOn !== undefined ? { fbOn } : {}), ...(fbAt !== undefined ? { fbAt } : {}), ...(schedOn ? { schedOn } : {}), ...(schedDays ? { schedDays } : {}), ...(schedStart ? { schedStart } : {}), ...(schedEnd ? { schedEnd } : {}) }
         }
         case 'xlate': {
           // The `dis` contract: junk chat entries drop individually, a bad
@@ -2423,7 +2847,7 @@ function validateInner(raw: unknown): Inner | null {
           }
           const gAvatar =
             typeof o['avatar'] === 'string' && o['avatar'].startsWith('data:image/') && o['avatar'].length <= 60_000 ? o['avatar'] : undefined
-          return { kind: 'dev-sync', op: 'group', ts: o['ts'], gid, name: o['name'], members: members as string[], admin: o['admin'], epoch, ...(o['pending'] === true ? { pending: true } : {}), ...(o['removed'] === true ? { removed: true } : {}), ...(gAvatar ? { avatar: gAvatar } : {}) }
+          return { kind: 'dev-sync', op: 'group', ts: o['ts'], gid, name: o['name'], members: members as string[], admin: o['admin'], epoch, ...(o['pending'] === true ? { pending: true } : {}), ...(o['removed'] === true ? { removed: true } : {}), ...(gAvatar ? { avatar: gAvatar } : {}), ...(o['cor'] === true ? { cor: true as const } : {}) }
         }
         case 'channel': {
           // cwelcome-discipline for the record's own-device mirror: corrupt ids
@@ -2481,7 +2905,7 @@ function validateInner(raw: unknown): Inner | null {
           const avatar =
             typeof o['avatar'] === 'string' && o['avatar'].startsWith('data:image/') && o['avatar'].length <= 60_000 ? o['avatar'] : undefined
           const caps = Array.isArray(o['caps'])
-            ? o['caps'].filter((c): c is string => typeof c === 'string' && c.length <= 8).slice(0, 16)
+            ? o['caps'].filter((c): c is string => typeof c === 'string' && c.length <= 8).slice(0, 24)
             : undefined
           const status = validStatus(o['status'])
           const bio = normalizeBio(o['bio'])
@@ -2489,7 +2913,7 @@ function validateInner(raw: unknown): Inner | null {
           // The sender's stored last-seen for this contact — junk drops the
           // field; receivers merge it forward-only, clamped to their own clock.
           const seen = typeof o['seen'] === 'number' && Number.isFinite(o['seen']) && o['seen'] > 0 ? o['seen'] : undefined
-          return { kind: 'dev-sync', op: 'contact-profile', ts: o['ts'], peer, name: o['name'], ...(avatar ? { avatar } : {}), ...(status ? { status } : {}), ...(bio ? { bio } : {}), ...(link ? { link } : {}), ...(o['zen'] === true ? { zen: true as const } : {}), ...(caps ? { caps } : {}), ...(seen ? { seen } : {}) }
+          return { kind: 'dev-sync', op: 'contact-profile', ts: o['ts'], peer, name: o['name'], ...(avatar ? { avatar } : {}), ...(status ? { status } : {}), ...(bio ? { bio } : {}), ...(link ? { link } : {}), ...(o['zen'] === true ? { zen: true as const } : {}), ...(o['zen'] === true && o['fb'] === true ? { fb: true as const } : {}), ...(o['knk'] === true ? { knk: true as const } : {}), ...(caps ? { caps } : {}), ...(seen ? { seen } : {}) }
         }
         case 'contact-devices': {
           // Same validation as a real dev-list (parseDevices), so a mirrored
@@ -2529,7 +2953,35 @@ function validateInner(raw: unknown): Inner | null {
           if (!isPk(id) && !isGid(id)) throw new ProtocolError('bad dev-sync note')
           if (typeof o['doc'] !== 'string' || o['doc'].length > NOTE_DOC_MAX) throw new ProtocolError('bad dev-sync note')
           if (!isTs(o['updatedAt'])) throw new ProtocolError('bad dev-sync note')
-          return { kind: 'dev-sync', op: 'note', ts: o['ts'], id, doc: o['doc'], updatedAt: o['updatedAt'] }
+          return { kind: 'dev-sync', op: 'note', ts: o['ts'], id, doc: o['doc'], updatedAt: o['updatedAt'], ...(isTs(o['bo']) ? { bo: o['bo'] } : {}) }
+        }
+        case 'note-part': {
+          const id = o['id']
+          if (!isPk(id) && !isGid(id)) throw new ProtocolError('bad dev-sync note-part')
+          if (typeof o['doc'] !== 'string' || o['doc'].length > NOTE_DOC_MAX) throw new ProtocolError('bad dev-sync note-part')
+          if (!isTs(o['updatedAt'])) throw new ProtocolError('bad dev-sync note-part')
+          const i = o['i']
+          const n = o['n']
+          if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > NOTE_PARTS_MAX) throw new ProtocolError('bad dev-sync note-part')
+          if (typeof i !== 'number' || !Number.isInteger(i) || i < 0 || i >= n) throw new ProtocolError('bad dev-sync note-part')
+          return { kind: 'dev-sync', op: 'note-part', ts: o['ts'], id, updatedAt: o['updatedAt'], i, n, doc: o['doc'], ...(isTs(o['bo']) ? { bo: o['bo'] } : {}) }
+        }
+        case 'note-digest': {
+          const raw = o['notes']
+          if (!Array.isArray(raw) || raw.length > NOTE_DIGEST_MAX) throw new ProtocolError('bad dev-sync note-digest')
+          const notes: NoteDigestEntry[] = []
+          for (const n of raw) {
+            // A junk line drops alone — one bad entry must not stall the other
+            // notes' repair (the hist digest's rule).
+            if (typeof n !== 'object' || n === null) continue
+            const e = n as Record<string, unknown>
+            const id = e['id']
+            const at = e['at']
+            if (!isPk(id) && !isGid(id)) continue
+            if (at !== 0 && !isTs(at)) continue
+            notes.push({ id, at: at as number })
+          }
+          return { kind: 'dev-sync', op: 'note-digest', ts: o['ts'], notes }
         }
         case 'hist': {
           const seq = o['seq']
@@ -2548,9 +3000,17 @@ function validateInner(raw: unknown): Inner | null {
             const rawDel = e['del']
             const del = Array.isArray(rawDel) && rawDel.length > 0 && rawDel.length <= 512 && rawDel.every(isId) ? (rawDel as string[]) : undefined
             const upto = isTs(e['upto']) ? e['upto'] : undefined
-            convos.push({ convo, ids: ids as string[], ...(del ? { del } : {}), ...(upto ? { upto } : {}) })
+            // `rx` (additive): junk entries drop alone, an over-long list drops
+            // whole — the ids still repair, only the act fingerprints wait.
+            const rawRx = e['rx']
+            const rx = Array.isArray(rawRx) && rawRx.length > 0 && rawRx.length <= 512 ? (rawRx.filter(isActEntry) as string[]) : []
+            convos.push({ convo, ids: ids as string[], ...(del ? { del } : {}), ...(upto ? { upto } : {}), ...(rx.length ? { rx } : {}) })
           }
-          return { kind: 'dev-sync', op: 'hist', ts: o['ts'], seq, convos }
+          // `ask` (additive): the sender wants the receiver's digest BACK even
+          // when this one surfaces nothing to request — the session-heal edge's
+          // shape, where the healed side's own digest can never name its holes.
+          // Old builds drop the field and simply don't answer, as before.
+          return { kind: 'dev-sync', op: 'hist', ts: o['ts'], seq, convos, ...(o['ask'] === 1 ? { ask: 1 as const } : {}) }
         }
         case 'hist-req': {
           const convo = o['convo']
@@ -2571,6 +3031,21 @@ function validateInner(raw: unknown): Inner | null {
           }
           if (!rows.length) return null // every row was junk — nothing to apply
           return { kind: 'dev-sync', op: 'hist-fill', ts: o['ts'], convo, rows }
+        }
+        case 'wiped': {
+          const raw = o['convos']
+          if (!Array.isArray(raw) || raw.length === 0 || raw.length > 64) throw new ProtocolError('bad dev-sync wiped')
+          const convos: { convo: string; at: number }[] = []
+          for (const c of raw) {
+            // A junk entry drops alone, as in the hist digest: one bad
+            // conversation must not stall the others' convergence.
+            if (typeof c !== 'object' || c === null) continue
+            const e = c as Record<string, unknown>
+            if (!isConvo(e['convo']) || !isTs(e['at'])) continue
+            convos.push({ convo: e['convo'], at: e['at'] })
+          }
+          if (!convos.length) return null // every entry was junk — nothing to apply
+          return { kind: 'dev-sync', op: 'wiped', ts: o['ts'], convos }
         }
         case 'unlink':
           return { kind: 'dev-sync', op: 'unlink', ts: o['ts'] }
@@ -2658,7 +3133,17 @@ function validateInner(raw: unknown): Inner | null {
  *  rendered had the frame arrived bare (content, not control), plus call rows
  *  and `once-open` (a view-once opened on one of my devices must consume the
  *  mirrored copies on the others). Excluding dev-* keeps echo nesting at depth 1. */
-const ECHOABLE = new Set<string>(['msg', 'edit', 'del', 'react', 'file-meta', 'gmsg', 'gedit', 'gdel', 'greact', 'gfile-meta', 'cpost', 'cdel', 'call-log', 'once-open'])
+const ECHOABLE = new Set<string>(['msg', 'edit', 'del', 'nopv', 'react', 'file-meta', 'gmsg', 'gedit', 'gdel', 'gnopv', 'greact', 'gfile-meta', 'cpost', 'cdel', 'call-log', 'once-open'])
+/** The 1:1 acts a CONTACT can make on a row, as `dev-sync op:'act'` mirrors them. */
+const ACTABLE = new Set<string>(['react', 'edit', 'del', 'nopv'])
+
+/** One `HistConvoDigest.rx` entry: a wire id, a colon, an 8-hex fingerprint
+ *  (cormode.ts rowActFp). Ids are base64url, so the colon can only be ours. */
+function isActEntry(x: unknown): x is string {
+  if (typeof x !== 'string' || x.length > 24 + 1 + 8) return false
+  const at = x.indexOf(':')
+  return at > 0 && isId(x.slice(0, at)) && /^[0-9a-f]{8}$/.test(x.slice(at + 1))
+}
 
 function isId(x: unknown): x is string {
   return typeof x === 'string' && x.length > 0 && x.length <= 24
@@ -2760,12 +3245,67 @@ export function encodeChunkFrame(
 ): Uint8Array {
   if (fid.length !== FID_BYTES) throw new ProtocolError('bad fid')
   const { nonce, cipher } = seal(chunk, theirPk, mySk)
+  return packChunkFrame(fid, index, nonce, cipher)
+}
+
+/** encodeChunkFrame with the sender→recipient X25519 already paid (boxPre) —
+ *  byte-identical output, so CHUNK_WIRE_BYTES and every budget built on it
+ *  keep holding. The COR file fan seals hundreds of chunks to one identity;
+ *  this is where 2 of its 3 per-chunk scalarmults go away. */
+export function encodeChunkFramePre(fid: Uint8Array, index: number, chunk: Uint8Array, pre: Uint8Array): Uint8Array {
+  if (fid.length !== FID_BYTES) throw new ProtocolError('bad fid')
+  const { nonce, cipher } = sealPre(chunk, pre)
+  return packChunkFrame(fid, index, nonce, cipher)
+}
+
+function packChunkFrame(fid: Uint8Array, index: number, nonce: Uint8Array, cipher: Uint8Array): Uint8Array {
   const out = new Uint8Array(BIN_HEADER + cipher.length)
   out.set(fid, 0)
   new DataView(out.buffer).setUint32(FID_BYTES, index)
   out.set(nonce, FID_BYTES + 4)
   out.set(cipher, BIN_HEADER)
   return out
+}
+
+// Fountain SYMBOL frames (the COR file lane's k-of-n redundancy, v1.654): the
+// SAME 44-byte layout with the index word's top bit set and `seq` in the low
+// bits; the body of a coded symbol (seq ≥ k) is the XOR of a deterministic
+// block subset (fountain.ts frameIndices, sid = first 4 bytes of the fid),
+// always exactly CHUNK_SIZE bytes (short last block zero-padded). Systematic
+// symbols (seq < k) are NOT flagged — they are byte-identical plain chunk
+// frames, so every legacy path reads them. OLD BUILDS provably drop a flagged
+// frame: their peekChunkFrame/decodeChunkFrame throw on index ≥ MAX_FILE_CHUNKS
+// (the flag bit dwarfs it), and senders only mint symbols for a recipient whose
+// EVERY device advertises 'cfs' — the both-sides device rule, because the
+// cor-mail path confirms undecodable frames (they'd be destroyed, not retried).
+export const SYM_FLAG = 0x80000000
+/** Junk bound for a flagged seq (k ≤ MAX_FILE_CHUNKS; repair mints past k, so
+ *  the bound is a small multiple, not a product limit). */
+export const MAX_SYM_SEQ = 8 * 1024
+
+export function encodeSymFrame(fid: Uint8Array, seq: number, body: Uint8Array, pre: Uint8Array): Uint8Array {
+  if (fid.length !== FID_BYTES) throw new ProtocolError('bad fid')
+  if (seq < 0 || seq >= MAX_SYM_SEQ) throw new ProtocolError('bad sym seq')
+  if (body.length !== CHUNK_SIZE) throw new ProtocolError('bad sym body')
+  const { nonce, cipher } = sealPre(body, pre)
+  return packChunkFrame(fid, (SYM_FLAG | seq) >>> 0, nonce, cipher)
+}
+
+/** Decrypt a FLAGGED symbol frame (box mode — COR files never ride fk). The
+ *  body must be a full block: a truncated coded symbol can't XOR. */
+export function decodeSymFrame(buf: ArrayBuffer, theirPk: Uint8Array, mySk: Uint8Array): { fid: string; seq: number; body: Uint8Array } {
+  if (buf.byteLength < BIN_HEADER + 16 || buf.byteLength > BIN_HEADER + CHUNK_SIZE + 64) {
+    throw new ProtocolError('bad chunk frame size')
+  }
+  const bytes = new Uint8Array(buf)
+  const word = new DataView(buf).getUint32(FID_BYTES)
+  if (!(word & SYM_FLAG)) throw new ProtocolError('not a sym frame')
+  const seq = word & ~SYM_FLAG & 0x7fffffff
+  if (seq >= MAX_SYM_SEQ) throw new ProtocolError('bad sym seq')
+  const nonce = bytes.subarray(FID_BYTES + 4, BIN_HEADER)
+  const body = open(nonce, bytes.subarray(BIN_HEADER), theirPk, mySk)
+  if (body.length !== CHUNK_SIZE) throw new ProtocolError('bad sym body')
+  return { fid: toB64u(bytes.subarray(0, FID_BYTES)), seq, body }
 }
 
 export function decodeChunkFrame(
@@ -2820,13 +3360,22 @@ export function decodeChunkFrameFk(buf: ArrayBuffer, fk: Uint8Array): { fid: str
  *  only — nothing is trusted until one of the decoders authenticates the frame,
  *  which re-parses this same header. Same guards as the decoders, so a frame
  *  that peeks clean can still be rejected only by its crypto. */
-export function peekChunkFrame(buf: ArrayBuffer): { fid: string; index: number } {
+export function peekChunkFrame(buf: ArrayBuffer): { fid: string; index: number; sym?: true } {
   if (buf.byteLength < BIN_HEADER + 16 || buf.byteLength > BIN_HEADER + CHUNK_SIZE + 64) {
     throw new ProtocolError('bad chunk frame size')
   }
-  const index = new DataView(buf).getUint32(FID_BYTES)
-  if (index >= MAX_FILE_CHUNKS) throw new ProtocolError('bad chunk')
-  return { fid: toB64u(new Uint8Array(buf).subarray(0, FID_BYTES)), index }
+  const word = new DataView(buf).getUint32(FID_BYTES)
+  // Flagged = a fountain SYMBOL (this build routes it to the peeler; builds
+  // that predate the lane threw here, which is the compat story — see SYM_FLAG).
+  if (word & SYM_FLAG) {
+    const seq = word & ~SYM_FLAG & 0x7fffffff
+    if (seq >= MAX_SYM_SEQ) throw new ProtocolError('bad chunk')
+    // `index` keeps the FLAGGED word so (fid, index) stays unique across both
+    // planes — the orphan buffer keys on the pair. Mask SYM_FLAG for the seq.
+    return { fid: toB64u(new Uint8Array(buf).subarray(0, FID_BYTES)), index: word >>> 0, sym: true }
+  }
+  if (word >= MAX_FILE_CHUNKS) throw new ProtocolError('bad chunk')
+  return { fid: toB64u(new Uint8Array(buf).subarray(0, FID_BYTES)), index: word }
 }
 
 // --- chunker / assembler ---

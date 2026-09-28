@@ -125,6 +125,13 @@ export class HostController implements PeerHandlers {
         // A device just joined (or left): hand the newcomers the world the
         // primary already has — roster, and each agent re-hellos + re-announces
         // status on its own next beat.
+        //
+        // OUR hello goes FIRST and is what makes the rest land: the phone drops
+        // an `a-host` from a pk it doesn't yet know is a Mac (caps 'host' — the
+        // anti-injection gate), and a freshly linked device has never heard from
+        // us. Without it the roster is discarded and every agent hello that
+        // follows classifies as a stranger's message request instead.
+        this.host.refan()
         this.announceRoster()
         for (const rt of this.agents.values()) {
           rt.peer.refan()

@@ -386,6 +386,7 @@ class LiveConvo {
   kill(): void {
     this.killed = true
     this.dead = true
+    this.setBackground(0) // the background work goes with the process; say so
     if (this.idleTimer) clearTimeout(this.idleTimer)
     if (this.liveTimer) clearTimeout(this.liveTimer)
     try {
@@ -442,6 +443,7 @@ class LiveConvo {
       }
     }
     this.dead = true
+    this.setBackground(0) // …same when the process exits on its own
     // stream closed under a live task (process exited without a result)
     if (this.turn) {
       const t = this.turn
@@ -454,7 +456,7 @@ class LiveConvo {
     switch (msg.type) {
       case 'system':
         if (msg.subtype === 'init' && msg.session_id) this.ctx.onSessionId(String(msg.session_id))
-        else if (msg.subtype === 'background_tasks_changed') this.bgTasks = msg.tasks.length
+        else if (msg.subtype === 'background_tasks_changed') this.setBackground(msg.tasks.length)
         return
       case 'stream_event': {
         if (msg.parent_tool_use_id) return // subagent chatter
@@ -604,6 +606,18 @@ class LiveConvo {
       tools: this.tools.slice(-LIVE_TOOLS_KEPT).map(({ name, line, state, at }) => ({ name, line, state, ...(state === 'run' ? { since: at } : {}) })),
       ...(this.todos.length ? { todos: this.todos } : {}),
     })
+  }
+
+  /** The live count of background tasks, announced onward whenever it moves.
+   *  This is the ONE signal that keeps meaning something after the turn ends —
+   *  a gate watch or a long build the agent started and promised to report on
+   *  outlives its turn, and until it lands the agent is neither working nor
+   *  done. Told once per change, so an idle process that never starts any is
+   *  silent. */
+  private setBackground(n: number): void {
+    if (n === this.bgTasks) return
+    this.bgTasks = n
+    this.ctx.onBackground?.(n)
   }
 
   // ---- idle release ----

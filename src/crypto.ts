@@ -179,6 +179,33 @@ export function seal(plain: Uint8Array, theirPk: Uint8Array, mySk: Uint8Array): 
   return { nonce, cipher }
 }
 
+/** The crypto_box subkey for (theirPk, mySk), so a hot loop pays the X25519
+ *  once per recipient instead of once per frame — a COR file fan seals hundreds
+ *  of chunks to ONE identity. sealPre under this key is byte-identical to
+ *  seal() (NaCl box IS secretbox under the beforenm subkey; the cross-engine
+ *  suite pins it). Callers must wipe the key when the pass ends (wipe()) —
+ *  it is a pairwise secret and never persists. */
+export function boxPre(theirPk: Uint8Array, mySk: Uint8Array): Uint8Array {
+  if (theirPk.length !== PK_BYTES) throw new CryptoError('bad public key length')
+  try {
+    return sodium.crypto_box_beforenm(theirPk, mySk)
+  } catch {
+    throw new CryptoError('bad DH point')
+  }
+}
+
+/** seal() with the X25519 already paid — same bytes on the wire. */
+export function sealPre(plain: Uint8Array, pre: Uint8Array): Sealed {
+  const nonce = sodium.randombytes_buf(NONCE_BYTES)
+  const cipher = sodium.crypto_secretbox_easy(plain, nonce, pre)
+  return { nonce, cipher }
+}
+
+/** Best-effort zeroization for a cached secret (beforenm subkey / DH). */
+export function wipe(secret: Uint8Array): void {
+  secret.fill(0)
+}
+
 /** Throws CryptoError on forgery, tampering, or wrong keys. */
 export function open(nonce: Uint8Array, cipher: Uint8Array, theirPk: Uint8Array, mySk: Uint8Array): Uint8Array {
   try {
@@ -263,7 +290,13 @@ export function blake2b(outLen: number, ...parts: Uint8Array[]): Uint8Array {
  * MAC (no length extension). 128-bit tag: ample for authentication.
  */
 export function corAuthTag(mySk: Uint8Array, theirPk: Uint8Array, frame: string): string {
-  return toB64u(blake2b(16, dhShared(mySk, theirPk), utf8Encode('p2pchat.corfrom.v1'), utf8Encode(frame)))
+  return corAuthTagPre(dhShared(mySk, theirPk), frame)
+}
+
+/** corAuthTag with the pairwise DH already paid — a file fan recomputed the
+ *  SAME 32 bytes once per chunk. The caller wipes the cached secret. */
+export function corAuthTagPre(dh: Uint8Array, frame: string): string {
+  return toB64u(blake2b(16, dh, utf8Encode('p2pchat.corfrom.v1'), utf8Encode(frame)))
 }
 
 /**

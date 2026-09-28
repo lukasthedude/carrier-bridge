@@ -46,6 +46,13 @@ export interface RunContext {
   onProgress(text: string): void
   /** live-turn snapshot for the phone's activity card (volatile; may be dropped) */
   onLive?(update: LiveUpdate): void
+  /** how many background tasks the live process is carrying, whenever it
+   *  changes — a `run_in_background` Bash (a gate watch, a long build) or a
+   *  backgrounded agent. Unlike everything else here this fires AFTER the turn
+   *  ends too: that is the whole point of it, the state where the agent has
+   *  stopped talking but is still watching something. Fires 0 when the process
+   *  dies, so nothing can be left claiming work that went with it. */
+  onBackground?(n: number): void
   /** ask the owner and resolve with their answer text; rejects if cancelled */
   onAsk(questions: AskQuestion[]): Promise<string>
   /** the agent finished a PLAN (plan mode's whole product): hand the markdown

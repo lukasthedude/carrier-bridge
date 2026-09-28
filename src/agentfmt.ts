@@ -249,3 +249,23 @@ export function shortModel(id: string): string {
   const name = family[0]!.toUpperCase() + family.slice(1)
   return version ? `${name} ${version}` : name
 }
+
+/** The glyph a live activity line wears in the agent chat's working block.
+ *  Derived from the LINE, not the tool name: the accumulated log (net.ts
+ *  mergeToolLog) keeps only lines, and every one of them was written by
+ *  bridge/toolline.ts, whose prefixes are the vocabulary matched here. An
+ *  unrecognized line (an MCP verb, a tool the bridge doesn't special-case)
+ *  falls back to the neutral 'tool' dot rather than guessing. */
+export type LiveGlyph = 'terminal' | 'read' | 'edit' | 'search' | 'agent' | 'plan' | 'ask' | 'todo' | 'tool'
+export function liveGlyph(line: string): LiveGlyph {
+  const s = line.trimStart()
+  if (s.startsWith('$ ')) return 'terminal'
+  if (s.startsWith('Read ')) return 'read'
+  if (s.startsWith('Edit ') || s.startsWith('Write ')) return 'edit'
+  if (s.startsWith('Search ') || s.startsWith('Find ') || s.startsWith('Fetch ')) return 'search'
+  if (s.startsWith('Agent: ')) return 'agent'
+  if (s === 'Present plan') return 'plan'
+  if (s === 'Question for you') return 'ask'
+  if (s === 'Update todos') return 'todo'
+  return 'tool'
+}

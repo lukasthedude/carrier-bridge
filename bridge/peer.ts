@@ -58,7 +58,7 @@ export interface PeerOpts {
 export interface PeerHandlers {
   // agent role
   onOwnerMessage?(text: string, msgId: string): void
-  onCtl?(ctl: { model?: string; cancel?: string; sync?: true; mode?: string; effort?: string; progress?: string; move?: { id: string; to: number }; steer?: string; ts: number }): void
+  onCtl?(ctl: { model?: string; cancel?: string; sync?: true; mode?: string; effort?: string; progress?: string; move?: { id: string; to: number }; steer?: string; retext?: { id: string; text: string }; ts: number }): void
   onOwnerConnected?(): void
   /** the owner asked for this agent's worktree diff (reply with sendDiff) */
   onDiffReq?(): void
@@ -236,6 +236,7 @@ export class CarrierPeer {
           ...(inner.progress ? { progress: inner.progress } : {}),
           ...(inner.move ? { move: inner.move } : {}),
           ...(inner.steer ? { steer: inner.steer } : {}),
+          ...(inner.retext ? { retext: inner.retext } : {}),
         })
         return
       case 'a-spawn':
@@ -288,10 +289,11 @@ export class CarrierPeer {
   // ---- send verbs (owner resolved internally) ----
 
   /** Send text to the owner, chunked to fit MAX_TEXT. Returns the first msg id.
-   *  `ccPush` shapes the WAKE, not the message: the relay titles the push
-   *  "Agent finished" / "Agent needs you" instead of "New message" (a
-   *  relay-visible tag like the zen-back one — no content, no name leaves the
-   *  E2E envelope). Old relays ignore it and fall back to the generic wake. */
+   *  `ccPush` shapes the WAKE, not the message: it rides as a relay-visible tag
+   *  like the zen-back one (no content, no name leaves the E2E envelope) and puts
+   *  the banner on this agent's OWN notification tag, so two agents never collapse
+   *  into one row. The words are "New message" either way — every banner but a
+   *  call says that. Old relays ignore it and fall back to the generic wake. */
   sendText(text: string, ccPush?: 'done' | 'ask'): string {
     if (!this.ownerPk || !text.trim()) return ''
     let firstId = ''
@@ -431,7 +433,7 @@ export class CarrierPeer {
     this.relay.send(to, toB64u(frame), { push: false, store: true, id: custodyId, bin: true })
   }
 
-  sendStatus(status: { state: string; model: string; models: string[]; queue: { id: string; title: string; state: string }[]; recent?: { title: string; ok: boolean; at: number }[]; mode?: string; effort?: string; progress?: string }): void {
+  sendStatus(status: { state: string; model: string; models: string[]; queue: { id: string; title: string; state: string }[]; recent?: { title: string; ok: boolean; at: number }[]; mode?: string; effort?: string; progress?: string; bg?: number }): void {
     if (!this.ownerPk) return
     this.fanOwner({
       kind: 'a-status',

@@ -240,12 +240,13 @@ export class Engine implements PeerHandlers {
     }
   }
 
-  onCtl(ctl: { model?: string; cancel?: string; sync?: true; mode?: string; effort?: string; progress?: string; move?: { id: string; to: number }; steer?: string; ts: number }): void {
+  onCtl(ctl: { model?: string; cancel?: string; sync?: true; mode?: string; effort?: string; progress?: string; move?: { id: string; to: number }; steer?: string; retext?: { id: string; text: string }; ts: number }): void {
     if (ctl.model) this.handleModel(ctl.model, true) // last-writer-wins; safe to apply anytime
     if (ctl.mode) this.handleMode(ctl.mode)
     if (ctl.effort) this.handleEffort(ctl.effort)
     if (ctl.progress) this.handleProgress(ctl.progress)
     if (ctl.move) this.moveTask(ctl.move)
+    if (ctl.retext) this.retextTask(ctl.retext)
     // Stale-guard the destructive/one-shot verbs the same way as cancel: a
     // mailbox-delayed steer must not hijack a task queued long after it.
     if (ctl.steer && Date.now() - ctl.ts <= CTL_STALE_MS) this.steer(ctl.steer)
@@ -286,13 +287,12 @@ export class Engine implements PeerHandlers {
     }
     this.state.queue.push(task)
     this.state.saveQueue() // persist BEFORE the relay is told we took custody
-    // A durable receipt for a task that lands BEHIND a running one — firing off
-    // a burst shouldn't feel like shouting into silence. Quiet (no push: the
-    // burst mustn't buzz, and the task ahead still pushes its own result), but
-    // mailboxed, so it's there the moment the phone is looked at. The task that
-    // starts immediately needs none — its typing dots and result speak for it.
-    const ahead = this.state.queue.filter((t) => t.id !== id && (t.state === 'running' || t.state === 'queued')).length
-    if (ahead > 0) this.peer.sendQuietText(`📥 Queued behind ${ahead} task${ahead > 1 ? 's' : ''}.`)
+    // A "📥 Queued behind N tasks." receipt used to land here. It was the only
+    // thing saying a task had been taken — but the phone now holds a queued
+    // task OUT of the transcript until it starts (db.ts `held`) and shows it in
+    // the queue panel instead, so the receipt was a bubble arriving for a task
+    // whose own bubble was deliberately not there: exactly backwards. The
+    // status this emits IS the receipt now.
     this.events.onTaskAdded?.(task.title)
     this.emitStatus()
     this.kick()
@@ -351,6 +351,15 @@ export class Engine implements PeerHandlers {
           if (todoSig(update.todos) !== before) this.refreshBubble() // a milestone moved
         }
         this.peer.sendLive(task.id, update, this.liveTiming())
+      },
+      // Background work outlives the turn, so this arrives after the run is over
+      // too — that is the state it exists to name. Re-announce on every move:
+      // the phone only hears status on transitions, and one that never came
+      // back would leave a row claiming to watch something that finished.
+      onBackground: (n) => {
+        if (n === this.bgTasks) return
+        this.bgTasks = n
+        this.emitStatus()
       },
       onAsk: (questions) => this.ask(task, questions),
       // The plan artifact rides QUIET (the ask right behind it carries the
@@ -423,8 +432,8 @@ export class Engine implements PeerHandlers {
       // the cancel path already sent a "cancelled" note
     } else if (ok) {
       // Just the result — no model/duration/cost footer (that's plumbing, not
-      // conversation; the model already shows in the pill). The push wears the
-      // "Agent finished" face (relay tag).
+      // conversation; the model already shows in the pill). The 'done' tag puts
+      // the wake on this agent's own notification row (relay tag).
       this.peer.sendText(`✅ ${result}`, 'done')
     } else {
       this.peer.sendText(`❌ ${result}`, 'done')
@@ -451,7 +460,7 @@ export class Engine implements PeerHandlers {
     this.state.saveQueue()
     this.stopTyping()
     const askId = toB64u(randomBytes(6))
-    const msgId = this.peer.sendText(renderQuestions(questions), 'ask') // the push says "Agent needs you"
+    const msgId = this.peer.sendText(renderQuestions(questions), 'ask') // wakes on this agent's own tag
     this.peer.sendAsk(askId, msgId || askId, questions)
     this.emitStatus()
     return new Promise<string>((resolve, reject) => {
@@ -560,6 +569,21 @@ export class Engine implements PeerHandlers {
     this.emitStatus()
   }
 
+  /** Rewrite a QUEUED task's prompt. Only queued: a running task's text has
+   *  already been handed to the model, and a finished one is history — editing
+   *  either would be a lie about what was asked. The title is re-derived, so
+   *  the phone's row says the new thing the moment the status lands. */
+  private retextTask(edit: { id: string; text: string }): void {
+    const body = edit.text.trim()
+    if (!body) return
+    const task = this.state.queue.find((t) => t.id === edit.id && t.state === 'queued')
+    if (!task) return
+    task.text = body
+    task.title = taskTitle(body)
+    this.state.saveQueue()
+    this.emitStatus()
+  }
+
   /** Promote a queued task into the LIVE run: its text is injected into the
    *  running conversation as the next turn (Conductor-style steering). With
    *  nothing running (or a runner that can't steer) it degrades to run-next. */
@@ -591,6 +615,10 @@ export class Engine implements PeerHandlers {
     this.peer.sendText(`📂 Project → ${name} (applies to your next task).`)
   }
 
+  /** background tasks the live process is carrying (a gate watch, a long build);
+   *  survives the turn that started them — see the onBackground hook above. */
+  private bgTasks = 0
+
   private removeTask(id: string): void {
     this.state.queue = this.state.queue.filter((t) => t.id !== id)
     this.state.saveQueue()
@@ -620,6 +648,9 @@ export class Engine implements PeerHandlers {
       mode: this.currentMode === 'bypassPermissions' ? 'bypass' : this.currentMode,
       ...(this.currentEffort ? { effort: this.currentEffort } : {}),
       progress: this.currentProgress === 'final' || this.currentProgress === 'all' ? this.currentProgress : this.config.progress,
+      // Sent whatever the state is — the phone decides what to draw with it, and
+      // a busy agent that also has a gate watch running is still the truth.
+      ...(this.bgTasks > 0 ? { bg: this.bgTasks } : {}),
     })
   }
 

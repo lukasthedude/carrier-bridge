@@ -84,6 +84,7 @@ const sodium = {
 
   crypto_box_easy: (m: Uint8Array, nonce: Uint8Array, pk: Uint8Array, sk: Uint8Array): Uint8Array =>
     req().crypto_box_easy(m, nonce, pk, sk),
+  crypto_box_beforenm: (pk: Uint8Array, sk: Uint8Array): Uint8Array => req().crypto_box_beforenm(pk, sk),
   crypto_box_open_easy: (c: Uint8Array, nonce: Uint8Array, pk: Uint8Array, sk: Uint8Array): Uint8Array =>
     req().crypto_box_open_easy(c, nonce, pk, sk),
   crypto_box_seal: (m: Uint8Array, pk: Uint8Array): Uint8Array => req().crypto_box_seal(m, pk),
